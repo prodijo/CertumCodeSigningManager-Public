@@ -30,6 +30,15 @@ Live SimplySign behavior must be tested with an active Certum SimplySign account
 
 PowerShell `.ps1` files are handled through Windows PowerShell Authenticode cmdlets rather than SignTool. The application checks an existing script signature before signing and performs a post-sign verification. Review script contents before signing: a valid signature confirms publisher integrity, not that a script is safe to execute.
 
+## Screenshot
+
+### Certum Code Signing Manager
+
+Graphical interface for managing code-signing certificates, 
+selecting files, signing executables and verifying digital signatures.
+
+![Certum Code Signing Manager](images/certum-code-signing-manager.png)
+
 ## Requirements
 
 - Windows 10 or Windows 11.
