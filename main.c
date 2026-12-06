@@ -1,0 +1,3381 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commdlg.h>
+#include <commctrl.h>
+#include <richedit.h>
+#include <stdio.h>
+#include <wchar.h>
+#include <wctype.h>
+#include <stdlib.h>
+#include <string.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <strsafe.h>
+#include <wincrypt.h>
+#include <ncrypt.h>
+#include <winscard.h>
+
+/* CNG provider name property; passed as a literal for SDK compatibility. */
+#include <tlhelp32.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include "resource.h"
+
+#pragma comment(lib, "Advapi32.lib")
+#pragma comment(lib, "Crypt32.lib")
+#pragma comment(lib, "Ncrypt.lib")
+#pragma comment(lib, "Wintrust.lib")
+#pragma comment(lib, "Shell32.lib")
+#pragma comment(lib, "Winscard.lib")
+
+#define ID_TOOL 101
+#define ID_CERT 102
+#define ID_TS 103
+#define ID_LIST 104
+#define ID_BROWSE 105
+#define ID_ADD 106
+#define ID_REMOVE 107
+#define ID_CLEAR 108
+#define ID_SIGN 109
+#define ID_VERIFY 110
+#define ID_STATUS 111
+#define ID_DEFAULTS 112
+#define ID_CERTCHECK 113
+#define ID_ABOUT 40001
+#define ID_RESULT_COPY 42001
+#define ID_RESULT_LOG 42002
+#define ID_RESULT_CLOSE 42003
+#define ID_RESULT_EDIT 42004
+#define ID_LOG_CHOOSE 40002
+#define ID_LOG_OPEN 40003
+#define ID_ADD_FOLDER 114
+#define ID_CERT_SOURCE 115
+#define ID_CERT_SOURCE_STATUS 117
+#define ID_CERT_DETAILS 118
+#define MAX_FILES 256
+#define PATH_CAP 32768
+#define LOG_MAX_BYTES (5ULL * 1024ULL * 1024ULL)
+#define LOG_RETENTION_DAYS 365
+#define SIGNTOOL_TIMEOUT_MS (5UL * 60UL * 1000UL)
+#define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+static HINSTANCE g_hinst;
+static HWND g_hwnd, g_tool, g_cert, g_ts, g_list, g_status;
+static HWND g_certSource, g_certSourceStatus, g_certSourceLabel;
+static wchar_t g_certSourceDetails[2048] = L"Diagnostics have not been refreshed.";
+static wchar_t g_files[MAX_FILES][PATH_CAP];
+static int g_count;
+static int g_fileResult[MAX_FILES]; /* 0=pending, 1=success, -1=failed */
+static const wchar_t* DEFAULT_TOOL_PATH = L"";
+static const wchar_t* CERT_SHA1 = L"";
+static const wchar_t* TS_URL = L"http://timestamp.digicert.com";
+static const wchar_t* APP_VERSION = L"1.1.3";
+static int g_certificateSource = 0; /* Expected provider: 0=Auto, 1=Physical Card, 2=SimplySign Cloud */
+static const wchar_t* SETTINGS_KEY = L"Software\\Certum\\CodeSigningManager";
+static wchar_t g_lastFolder[PATH_CAP] = L"";
+static wchar_t g_logFolder[PATH_CAP] = L"";
+static BOOL g_manualToolPath = FALSE; /* FALSE = automatically select newest SDK SignTool. */
+
+/* Large scratch buffers in UI routines use static storage to avoid stack exhaustion.
+   These routines are invoked synchronously on the single Win32 UI thread. */
+static wchar_t* g_resultText = NULL;
+static HMODULE g_richEditModule = NULL;
+
+/* Store only non-secret preferences. Never store a smart-card PIN or private key. */
+static BOOL registry_read_string(HKEY key, const wchar_t* name, wchar_t* value, DWORD cch)
+{
+    if (!key || !name || !value || cch == 0 ||
+        cch > MAXDWORD / sizeof(wchar_t))
+        return FALSE;
+
+    value[0] = L'\0';
+    DWORD type = 0;
+    DWORD bytes = cch * (DWORD)sizeof(wchar_t);
+    LONG rc = RegQueryValueExW(key, name, NULL, &type, (BYTE*)value, &bytes);
+    if (rc != ERROR_SUCCESS || type != REG_SZ ||
+        bytes < sizeof(wchar_t) || bytes > cch * sizeof(wchar_t)) {
+        value[0] = L'\0';
+        return FALSE;
+    }
+
+    value[cch - 1] = L'\0';
+    return TRUE;
+}
+
+static void registry_write_string(HKEY key, const wchar_t* name, const wchar_t* value)
+{
+    if (value)
+        RegSetValueExW(key, name, 0, REG_SZ, (const BYTE*)value,
+            (DWORD)((wcslen(value) + 1) * sizeof(wchar_t)));
+}
+
+static BOOL registry_read_dword(HKEY key, const wchar_t* name, DWORD* value)
+{
+    DWORD type = 0, bytes = sizeof(*value);
+    return RegQueryValueExW(key, name, NULL, &type, (BYTE*)value, &bytes) == ERROR_SUCCESS &&
+        type == REG_DWORD && bytes == sizeof(*value);
+}
+
+
+static BOOL save_settings(void);
+static void status(const wchar_t* s);
+static void update_configuration_status(void);
+static void update_action_buttons(void);
+static BOOL is_valid_http_url(const wchar_t* value);
+
+static BOOL ensure_directory(const wchar_t* path)
+{
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES)
+        return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (CreateDirectoryW(path, NULL)) return TRUE;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+static BOOL get_default_log_folder(wchar_t* path, size_t cch)
+{
+    if (!path || cch == 0) return FALSE;
+    path[0] = L'\0';
+    if (FAILED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE,
+        NULL, SHGFP_TYPE_CURRENT, path))) return FALSE;
+
+    size_t len = wcslen(path);
+    if (len + 48 >= cch) return FALSE;
+    if (len && path[len - 1] != L'\\') wcscat_s(path, cch, L"\\");
+    wcscat_s(path, cch, L"CertumCodeSigningManager");
+    if (!ensure_directory(path)) return FALSE;
+    wcscat_s(path, cch, L"\\Logs");
+    return ensure_directory(path);
+}
+
+static BOOL ensure_log_folder(void)
+{
+    if (!g_logFolder[0] &&
+        !get_default_log_folder(g_logFolder, ARRAY_COUNT(g_logFolder)))
+        return FALSE;
+    return ensure_directory(g_logFolder);
+}
+
+static BOOL build_log_file_path(const wchar_t* name, wchar_t* path, size_t cch)
+{
+    if (!name || !path || cch == 0 || !ensure_log_folder()) return FALSE;
+    return swprintf_s(path, cch, L"%ls\\%ls", g_logFolder, name) > 0;
+}
+
+static void open_log_folder(HWND owner)
+{
+    if (!ensure_log_folder()) {
+        MessageBoxW(owner, L"The log folder could not be created or accessed.",
+            L"Log folder", MB_OK | MB_ICONERROR);
+        return;
+    }
+    HINSTANCE result = (HINSTANCE)ShellExecuteW(owner, L"open",
+        g_logFolder, NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)result <= 32)
+        MessageBoxW(owner, L"Windows could not open the log folder.",
+            L"Log folder", MB_OK | MB_ICONWARNING);
+}
+
+static void choose_log_folder(HWND owner)
+{
+    if (!ensure_log_folder()) {
+        MessageBoxW(owner, L"The current log folder is unavailable.",
+            L"Log folder", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = owner;
+    bi.lpszTitle = L"Select a folder for Certum log files";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+
+    static wchar_t selected[PATH_CAP] = L"";
+    BOOL ok = SHGetPathFromIDListW(pidl, selected);
+    CoTaskMemFree(pidl);
+    if (!ok || !selected[0]) return;
+
+    if (!ensure_directory(selected)) {
+        MessageBoxW(owner, L"The selected folder cannot be accessed.",
+            L"Log folder", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    wcscpy_s(g_logFolder, ARRAY_COUNT(g_logFolder), selected);
+    if (!save_settings()) {
+        MessageBoxW(owner,
+            L"The log folder was changed for this session, but Windows could not save the setting. It may not be retained after restart.",
+            L"Log folder setting warning", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    MessageBoxW(owner,
+        L"The log folder has been changed and saved. New log entries will be saved there.",
+        L"Log folder", MB_OK | MB_ICONINFORMATION);
+}
+
+static BOOL path_is_signtool(const wchar_t* path)
+{
+    if (!path || !path[0]) return FALSE;
+    const wchar_t* base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    DWORD attrs = GetFileAttributesW(path);
+    return _wcsicmp(base, L"signtool.exe") == 0 &&
+        attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static BOOL try_signtool_candidate(const wchar_t* path, wchar_t* result, size_t cch)
+{
+    if (!path_is_signtool(path) || !result || cch == 0) return FALSE;
+    return SUCCEEDED(StringCchCopyW(result, cch, path));
+}
+
+static BOOL parse_sdk_version(const wchar_t* text, unsigned long parts[4])
+{
+    if (!text || !parts) return FALSE;
+    unsigned long a = 0, b = 0, c = 0, d = 0;
+    wchar_t tail = L'\0';
+    if (swscanf_s(text, L"%lu.%lu.%lu.%lu%c", &a, &b, &c, &d, &tail, 1) != 4)
+        return FALSE;
+    parts[0] = a; parts[1] = b; parts[2] = c; parts[3] = d;
+    return TRUE;
+}
+
+static BOOL sdk_version_is_newer(const wchar_t* candidate, const wchar_t* current)
+{
+    unsigned long a[4], b[4];
+    if (!parse_sdk_version(candidate, a)) return FALSE;
+    if (!parse_sdk_version(current, b)) return TRUE;
+    for (int i = 0; i < 4; ++i) {
+        if (a[i] != b[i]) return a[i] > b[i];
+    }
+    return FALSE;
+}
+
+static BOOL find_signtool_in_sdk_root_arch(const wchar_t* root, const wchar_t* arch,
+    wchar_t* result, size_t cch)
+{
+    if (!root || !root[0] || !arch || !result || cch == 0) return FALSE;
+    static wchar_t pattern[PATH_CAP], candidate[PATH_CAP];
+    static wchar_t best[PATH_CAP], bestVersion[128];
+    best[0] = L'\0';
+    bestVersion[0] = L'\0';
+    WIN32_FIND_DATAW data;
+    HANDLE find;
+
+    if (FAILED(StringCchPrintfW(pattern, ARRAY_COUNT(pattern), L"%ls\\bin\\*", root)))
+        return FALSE;
+    find = FindFirstFileW(pattern, &data);
+    if (find == INVALID_HANDLE_VALUE) return FALSE;
+
+    do {
+        unsigned long versionParts[4];
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            data.cFileName[0] == L'.' || !parse_sdk_version(data.cFileName, versionParts))
+            continue;
+        if (FAILED(StringCchPrintfW(candidate, ARRAY_COUNT(candidate),
+            L"%ls\\bin\\%ls\\%ls\\signtool.exe", root, data.cFileName, arch)) ||
+            !path_is_signtool(candidate))
+            continue;
+        if (!bestVersion[0] || sdk_version_is_newer(data.cFileName, bestVersion)) {
+            StringCchCopyW(best, ARRAY_COUNT(best), candidate);
+            StringCchCopyW(bestVersion, ARRAY_COUNT(bestVersion), data.cFileName);
+        }
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+
+    return best[0] && try_signtool_candidate(best, result, cch);
+}
+
+static BOOL find_signtool_in_sdk_root(const wchar_t* root, wchar_t* result, size_t cch)
+{
+    /* For this x64 application, always prefer the newest x64 SignTool.
+       Use x86 only as a last resort when the SDK has no x64 copy. */
+    if (find_signtool_in_sdk_root_arch(root, L"x64", result, cch)) return TRUE;
+    if (find_signtool_in_sdk_root_arch(root, L"x86", result, cch)) return TRUE;
+
+    static wchar_t candidate[PATH_CAP];
+    if (SUCCEEDED(StringCchPrintfW(candidate, ARRAY_COUNT(candidate),
+        L"%ls\\bin\\x64\\signtool.exe", root)) &&
+        try_signtool_candidate(candidate, result, cch)) return TRUE;
+    return FALSE;
+}
+
+static BOOL discover_signtool(wchar_t* result, size_t cch)
+{
+    if (!result || cch == 0) return FALSE;
+    result[0] = L'\0';
+
+    /* First use the Windows SDK installation root registered by the installer. */
+    HKEY key = NULL;
+    static wchar_t sdkRoot[PATH_CAP];
+    sdkRoot[0] = L'\0';
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Windows Kits\\Installed Roots", 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        registry_read_string(key, L"KitsRoot10", sdkRoot, ARRAY_COUNT(sdkRoot));
+        RegCloseKey(key);
+        if (find_signtool_in_sdk_root(sdkRoot, result, cch)) return TRUE;
+    }
+
+    /* Check standard installation roots as a fallback. */
+    static wchar_t base[PATH_CAP];
+    DWORD n = GetEnvironmentVariableW(L"ProgramFiles(x86)", base, (DWORD)ARRAY_COUNT(base));
+    if (n > 0 && n < ARRAY_COUNT(base)) {
+        if (SUCCEEDED(StringCchCatW(base, ARRAY_COUNT(base), L"\\Windows Kits\\10")) &&
+            find_signtool_in_sdk_root(base, result, cch)) return TRUE;
+    }
+    n = GetEnvironmentVariableW(L"ProgramFiles", base, (DWORD)ARRAY_COUNT(base));
+    if (n > 0 && n < ARRAY_COUNT(base)) {
+        static wchar_t sdkPath[PATH_CAP];
+        if (SUCCEEDED(StringCchPrintfW(sdkPath, ARRAY_COUNT(sdkPath), L"%ls\\Windows Kits\\10", base)) &&
+            find_signtool_in_sdk_root(sdkPath, result, cch)) return TRUE;
+    }
+
+    /* Finally allow a SignTool installation already exposed through PATH. */
+    if (SearchPathW(NULL, L"signtool.exe", NULL, (DWORD)cch, result, NULL) > 0 &&
+        path_is_signtool(result)) return TRUE;
+    result[0] = L'\0';
+    return FALSE;
+}
+
+static void load_settings(void)
+{
+    HKEY key = NULL;
+    LONG openResult = RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, KEY_QUERY_VALUE, &key);
+    static wchar_t value[PATH_CAP];
+    if (openResult == ERROR_SUCCESS) {
+        if (registry_read_string(key, L"SignToolPath", value, ARRAY_COUNT(value)) && path_is_signtool(value))
+            SetWindowTextW(g_tool, value);
+        if (registry_read_string(key, L"SignToolPathMode", value, ARRAY_COUNT(value)))
+            g_manualToolPath = (_wcsicmp(value, L"Manual") == 0);
+        if (registry_read_string(key, L"CertificateSHA1", value, ARRAY_COUNT(value)) && value[0])
+            SetWindowTextW(g_cert, value);
+        if (registry_read_string(key, L"TimestampURL", value, ARRAY_COUNT(value)) && value[0])
+            SetWindowTextW(g_ts, value);
+        {
+            DWORD source = 0;
+            if (registry_read_dword(key, L"CertificateSource", &source) && source <= 2)
+                g_certificateSource = (int)source;
+            if (g_certSource) SendMessageW(g_certSource, CB_SETCURSEL, (WPARAM)g_certificateSource, 0);
+        }
+        if (registry_read_string(key, L"LastFolder", g_lastFolder, ARRAY_COUNT(g_lastFolder))) {
+            DWORD attrs = GetFileAttributesW(g_lastFolder);
+            if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+                g_lastFolder[0] = L'\0';
+        }
+        registry_read_string(key, L"LogFolder", g_logFolder, ARRAY_COUNT(g_logFolder));
+        RegCloseKey(key);
+    }
+
+    {
+        static wchar_t savedTool[PATH_CAP];
+        static wchar_t discovered[PATH_CAP];
+        savedTool[0] = L'\0';
+        discovered[0] = L'\0';
+        BOOL settingsSaved;
+
+        GetWindowTextW(g_tool, savedTool, (int)ARRAY_COUNT(savedTool));
+        if (!g_manualToolPath || !path_is_signtool(savedTool)) {
+            if (discover_signtool(discovered, ARRAY_COUNT(discovered))) {
+                SetWindowTextW(g_tool, discovered);
+                g_manualToolPath = FALSE;
+            }
+            else if (!path_is_signtool(savedTool)) {
+                SetWindowTextW(g_tool, L"");
+                g_manualToolPath = FALSE;
+            }
+        }
+
+        /* Persist the selected automatic/manual path and mode in HKCU. */
+        settingsSaved = save_settings();
+        /* Report both SignTool and certificate configuration on first startup. */
+        if (settingsSaved)
+            update_configuration_status();
+        else
+            status(L"Warning: settings could not be saved. Check the SignTool and certificate SHA-1 fields.");
+    }
+
+    if (g_logFolder[0]) {
+        DWORD attrs = GetFileAttributesW(g_logFolder);
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+            g_logFolder[0] = L'\0';
+    }
+    if (!g_logFolder[0])
+        get_default_log_folder(g_logFolder, ARRAY_COUNT(g_logFolder));
+}
+
+static BOOL save_settings(void)
+{
+    HKEY key = NULL;
+    DWORD disposition = 0;
+    LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, NULL, 0,
+        KEY_SET_VALUE, NULL, &key, &disposition);
+    if (rc != ERROR_SUCCESS) {
+        if (g_status) status(L"Warning: application settings could not be saved to the Windows registry.");
+        return FALSE;
+    }
+
+    BOOL ok = TRUE;
+    static wchar_t value[PATH_CAP];
+
+    GetWindowTextW(g_tool, value, (int)ARRAY_COUNT(value));
+    if (RegSetValueExW(key, L"SignToolPath", 0, REG_SZ, (const BYTE*)value,
+        (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+    {
+        const wchar_t* mode = g_manualToolPath ? L"Manual" : L"Auto";
+        if (RegSetValueExW(key, L"SignToolPathMode", 0, REG_SZ, (const BYTE*)mode,
+            (DWORD)((wcslen(mode) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+    }
+
+    GetWindowTextW(g_cert, value, (int)ARRAY_COUNT(value));
+    if (RegSetValueExW(key, L"CertificateSHA1", 0, REG_SZ, (const BYTE*)value,
+        (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+
+    GetWindowTextW(g_ts, value, (int)ARRAY_COUNT(value));
+    if (RegSetValueExW(key, L"TimestampURL", 0, REG_SZ, (const BYTE*)value,
+        (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+    {
+        DWORD source = (DWORD)g_certificateSource;
+        if (RegSetValueExW(key, L"CertificateSource", 0, REG_DWORD,
+            (const BYTE*)&source, sizeof(source)) != ERROR_SUCCESS) ok = FALSE;
+    }
+
+    const wchar_t* names[] = { L"LastFolder", L"LogFolder" };
+    const wchar_t* values[] = { g_lastFolder, g_logFolder };
+    for (int i = 0; i < 2; ++i) {
+        if (RegSetValueExW(key, names[i], 0, REG_SZ, (const BYTE*)values[i],
+            (DWORD)((wcslen(values[i]) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS)
+            ok = FALSE;
+    }
+
+    WINDOWPLACEMENT placement = { sizeof(placement) };
+    if (g_hwnd && GetWindowPlacement(g_hwnd, &placement)) {
+        RECT r = placement.rcNormalPosition;
+        DWORD x = (DWORD)r.left, y = (DWORD)r.top;
+        DWORD width = (DWORD)(r.right - r.left), height = (DWORD)(r.bottom - r.top);
+        if (RegSetValueExW(key, L"WindowX", 0, REG_DWORD, (const BYTE*)&x, sizeof(x)) != ERROR_SUCCESS) ok = FALSE;
+        if (RegSetValueExW(key, L"WindowY", 0, REG_DWORD, (const BYTE*)&y, sizeof(y)) != ERROR_SUCCESS) ok = FALSE;
+        if (RegSetValueExW(key, L"WindowWidth", 0, REG_DWORD, (const BYTE*)&width, sizeof(width)) != ERROR_SUCCESS) ok = FALSE;
+        if (RegSetValueExW(key, L"WindowHeight", 0, REG_DWORD, (const BYTE*)&height, sizeof(height)) != ERROR_SUCCESS) ok = FALSE;
+    }
+
+    RegCloseKey(key);
+    if (!ok && g_status)
+        status(L"Warning: some application settings could not be saved to the Windows registry.");
+    return ok;
+}
+
+static void restore_window_placement(HWND hwnd)
+{
+    HKEY key = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        return;
+    // Safe defaults prevent uninitialized values if registry reads fail.
+    DWORD x = 0, y = 0, width = 1040, height = 700;
+    BOOL valid = registry_read_dword(key, L"WindowX", &x) &&
+        registry_read_dword(key, L"WindowY", &y) &&
+        registry_read_dword(key, L"WindowWidth", &width) &&
+        registry_read_dword(key, L"WindowHeight", &height);
+    RegCloseKey(key);
+    if (!valid || width < 796 || height < 579 || width > 10000 || height > 10000)
+        return;
+
+    RECT work = { 0 };
+    POINT pt = { (LONG)x, (LONG)y };
+    HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(monitor, &mi))
+    {
+        work = mi.rcWork;
+        if ((LONG)x > work.right - 100 || (LONG)x + (LONG)width < work.left + 100 ||
+            (LONG)y > work.bottom - 50 || (LONG)y + (LONG)height < work.top + 50)
+        {
+            x = (DWORD)(work.left + 30);
+            y = (DWORD)(work.top + 30);
+        }
+    }
+    SetWindowPos(hwnd, NULL, (int)x, (int)y, (int)width, (int)height,
+        SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void status(const wchar_t* s) { SetWindowTextW(g_status, s); }
+
+static void restore_default_settings(void)
+{
+    BOOL signtoolFound;
+    g_manualToolPath = FALSE;
+    g_certificateSource = 0;
+    if (g_certSource) SendMessageW(g_certSource, CB_SETCURSEL, 0, 0);
+    static wchar_t discoveredTool[PATH_CAP];
+    discoveredTool[0] = L'\0';
+    signtoolFound = discover_signtool(discoveredTool, ARRAY_COUNT(discoveredTool));
+    if (signtoolFound)
+        SetWindowTextW(g_tool, discoveredTool);
+    else
+        SetWindowTextW(g_tool, L"");
+    SetWindowTextW(g_cert, CERT_SHA1);
+    SetWindowTextW(g_ts, TS_URL);
+    g_lastFolder[0] = L'\0';
+    if (!get_default_log_folder(g_logFolder, ARRAY_COUNT(g_logFolder))) {
+        status(signtoolFound
+            ? L"Defaults restored, but the default log folder could not be created."
+            : L"Defaults partly restored: SignTool.exe was not found and the default log folder could not be created.");
+        save_settings();
+        return;
+    }
+    if (!save_settings()) {
+        status(L"Defaults restored for this session, but some settings could not be saved to the registry.");
+        return;
+    }
+    update_configuration_status();
+}
+
+typedef struct FILE_ADD_COUNTS {
+    UINT added;
+    UINT duplicates;
+    UINT invalid;
+    UINT limit;
+    UINT emptyFolders;
+    UINT noSupportedFiles;
+} FILE_ADD_COUNTS;
+
+typedef enum FILE_SIGNATURE_STATE {
+    FILE_SIG_UNSIGNED = 0,
+    FILE_SIG_MATCHING_CERT,
+    FILE_SIG_OTHER_CERT,
+    FILE_SIG_INDETERMINATE
+} FILE_SIGNATURE_STATE;
+
+/* Shared extension filter for file picker, folder scan and Explorer drag/drop. */
+static BOOL is_signable_file(const wchar_t* path);
+
+static BOOL add_one_file(const wchar_t* path, FILE_ADD_COUNTS* counts)
+{
+    if (!path || !path[0]) { if (counts) ++counts->invalid; return FALSE; }
+    /* Reject shortcuts and all unsupported extensions regardless of how the
+       path entered the list. This is the final shared validation gate. */
+    if (!is_signable_file(path)) { if (counts) ++counts->invalid; return FALSE; }
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (counts) ++counts->invalid;
+        return FALSE;
+    }
+    for (int i = 0; i < g_count; ++i) {
+        if (_wcsicmp(g_files[i], path) == 0) {
+            if (counts) ++counts->duplicates;
+            return FALSE;
+        }
+    }
+    if (g_count >= MAX_FILES) {
+        if (counts) ++counts->limit;
+        return FALSE;
+    }
+    if (wcscpy_s(g_files[g_count], PATH_CAP, path) != 0) {
+        if (counts) ++counts->invalid;
+        return FALSE;
+    }
+    LRESULT added = SendMessageW(g_list, LB_ADDSTRING, 0, (LPARAM)path);
+    if (added == LB_ERR || added == LB_ERRSPACE) {
+        g_files[g_count][0] = L'\0';
+        if (counts) ++counts->invalid;
+        return FALSE;
+    }
+    ++g_count;
+    if (counts) ++counts->added;
+    update_action_buttons();
+    return TRUE;
+}
+
+static BOOL normalize_sha1(const wchar_t* input, wchar_t output[41])
+{
+    if (!input || !output) return FALSE;
+    size_t n = 0;
+    for (const wchar_t* p = input; *p; ++p) {
+        if (*p == L' ' || *p == L':' || *p == L'-') continue;
+        if (!iswxdigit(*p) || n >= 40) return FALSE;
+        output[n++] = (wchar_t)towupper(*p);
+    }
+    if (n != 40) return FALSE;
+    output[40] = L'\0';
+    return TRUE;
+}
+
+static BOOL parse_sha1(const wchar_t* input, BYTE hash[20])
+{
+    wchar_t hex[41];
+    if (!normalize_sha1(input, hex)) return FALSE;
+
+    for (int i = 0; i < 20; ++i)
+    {
+        wchar_t pair[3] = { hex[i * 2], hex[i * 2 + 1], 0 };
+        wchar_t* end = NULL;
+        unsigned long value = wcstoul(pair, &end, 16);
+        if (!end || *end != L'\0' || value > 255)
+            return FALSE;
+        hash[i] = (BYTE)value;
+    }
+    return TRUE;
+}
+
+static void check_certificate(void)
+{
+    wchar_t thumbprint[128];
+    BYTE hash[20];
+    GetWindowTextW(g_cert, thumbprint, (int)ARRAY_COUNT(thumbprint));
+
+    if (!parse_sha1(thumbprint, hash))
+    {
+        MessageBoxW(g_hwnd,
+            L"Enter a valid certificate SHA-1 thumbprint containing 40 hexadecimal digits. Spaces, colons and hyphens are allowed as separators.",
+            L"Certificate check", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+        CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_OPEN_EXISTING_FLAG |
+        CERT_STORE_READONLY_FLAG, L"MY");
+
+    if (!store)
+    {
+        MessageBoxW(g_hwnd, L"Could not open the current-user certificate store.",
+            L"Certificate check", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    CRYPT_HASH_BLOB blob;
+    blob.cbData = sizeof(hash);
+    blob.pbData = hash;
+
+    PCCERT_CONTEXT cert = CertFindCertificateInStore(store,
+        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
+        CERT_FIND_SHA1_HASH, &blob, NULL);
+
+    if (!cert)
+    {
+        CertCloseStore(store, 0);
+        MessageBoxW(g_hwnd,
+            L"No matching certificate was found in the current-user Personal store (MY).\r\n\r\n"
+            L"Insert the Certum token and check that its certificate is visible in Windows.",
+            L"Certificate check", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    wchar_t subject[512] = L"(unknown)";
+    wchar_t issuer[512] = L"(unknown)";
+    CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL,
+        subject, (DWORD)ARRAY_COUNT(subject));
+    CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        CERT_NAME_ISSUER_FLAG, NULL, issuer, (DWORD)ARRAY_COUNT(issuer));
+
+    SYSTEMTIME notBefore = { 0 }, notAfter = { 0 };
+    FileTimeToSystemTime(&cert->pCertInfo->NotBefore, &notBefore);
+    FileTimeToSystemTime(&cert->pCertInfo->NotAfter, &notAfter);
+
+    DWORD ekuSize = 0;
+    BOOL hasCodeSigningEku = FALSE;
+    if (CertGetEnhancedKeyUsage(cert, 0, NULL, &ekuSize))
+    {
+        PCERT_ENHKEY_USAGE eku = (PCERT_ENHKEY_USAGE)LocalAlloc(LPTR, ekuSize);
+        if (eku && CertGetEnhancedKeyUsage(cert, 0, eku, &ekuSize))
+        {
+            for (DWORD i = 0; i < eku->cUsageIdentifier; ++i)
+                if (strcmp(eku->rgpszUsageIdentifier[i], szOID_PKIX_KP_CODE_SIGNING) == 0)
+                    hasCodeSigningEku = TRUE;
+        }
+        if (eku) LocalFree(eku);
+    }
+
+    LONG timeState = CertVerifyTimeValidity(NULL, cert->pCertInfo);
+    BOOL currentlyValid = (timeState == 0);
+    wchar_t report[2048];
+    swprintf_s(report, ARRAY_COUNT(report),
+        L"CERTIFICATE FOUND\r\nStore: Current User\\Personal (MY)\r\n\r\n"
+        L"SUBJECT\r\n%ls\r\n\r\nISSUER\r\n%ls\r\n\r\n"
+        L"VALIDITY PERIOD\r\nFrom: %04u-%02u-%02u\r\nUntil: %04u-%02u-%02u\r\n\r\n"
+        L"STATUS: %ls\r\nCode Signing purpose (EKU): %ls\r\n\r\n"
+        L"Note: this check does not perform a full trust-chain or revocation check, "
+        L"and does not test access to the smart-card private key.",
+        subject, issuer,
+        notBefore.wYear, notBefore.wMonth, notBefore.wDay,
+        notAfter.wYear, notAfter.wMonth, notAfter.wDay,
+        currentlyValid ? L"Currently valid" : (timeState < 0 ? L"Not yet valid" : L"Expired"),
+        hasCodeSigningEku ? L"Present" : L"Not confirmed");
+
+    MessageBoxW(g_hwnd, report, L"Certificate details",
+        currentlyValid && hasCodeSigningEku ? MB_OK | MB_ICONINFORMATION : MB_OK | MB_ICONWARNING);
+
+    CertFreeCertificateContext(cert);
+    CertCloseStore(store, 0);
+}
+
+#define ABOUT_CLASS L"CertumCSMAbout"
+
+static HWND about_add_row(HWND parent, HINSTANCE instance,
+    const wchar_t* text, int x, int y, int width, int height,
+    DWORD style, BOOL bold)
+{
+    HWND row = CreateWindowExW(0, L"STATIC", text,
+        WS_CHILD | WS_VISIBLE | style,
+        x, y, width, height, parent, NULL, instance, NULL);
+    if (row && bold)
+    {
+        HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        SendMessageW(row, WM_SETFONT, (WPARAM)font, TRUE);
+    }
+    return row;
+}
+
+static LRESULT CALLBACK about_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m)
+    {
+    case WM_CREATE:
+    {
+        HINSTANCE instance = (HINSTANCE)GetWindowLongPtrW(h, GWLP_HINSTANCE);
+        HICON icon = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(IDI_ICON1),
+            IMAGE_ICON, 64, 64, LR_DEFAULTCOLOR | LR_SHARED);
+
+        HWND iconControl = CreateWindowExW(0, L"STATIC", L"",
+            WS_CHILD | WS_VISIBLE | SS_ICON,
+            28, 24, 64, 64, h, NULL, instance, NULL);
+        if (iconControl && icon)
+            SendMessageW(iconControl, STM_SETICON, (WPARAM)icon, 0);
+
+        about_add_row(h, instance, L"Certum Code Signing Manager",
+            112, 26, 420, 32, SS_LEFT | SS_CENTERIMAGE, TRUE);
+        wchar_t versionText[64];
+        swprintf_s(versionText, ARRAY_COUNT(versionText), L"Version %ls", APP_VERSION);
+        about_add_row(h, instance, versionText,
+            112, 58, 420, 26, SS_LEFT | SS_CENTERIMAGE, TRUE);
+
+        about_add_row(h, instance, L"ABOUT",
+            28, 112, 520, 26, SS_LEFT | SS_CENTERIMAGE, TRUE);
+        about_add_row(h, instance, L"Developed by Jorma Rodionoff",
+            28, 150, 520, 26, SS_LEFT | SS_CENTERIMAGE, TRUE);
+        about_add_row(h, instance,
+            L"Copyright \u00A9 2026 Jorma Rodionoff. Licensed under the MIT License.",
+            28, 182, 520, 26, SS_LEFT | SS_CENTERIMAGE, FALSE);
+
+        about_add_row(h, instance,
+            L"Developed using Microsoft Visual Studio and the C programming language.",
+            28, 226, 520, 38, SS_LEFT, FALSE);
+        about_add_row(h, instance,
+            L"Built for Microsoft Windows using native Win32 APIs and Microsoft SignTool.",
+            28, 270, 520, 38, SS_LEFT, FALSE);
+
+        about_add_row(h, instance,
+            L"Code signing and digital signature verification utility.",
+            28, 326, 520, 26, SS_LEFT | SS_CENTERIMAGE, FALSE);
+        about_add_row(h, instance,
+            L"Open-source software: see the LICENSE file (MIT License).",
+            28, 358, 520, 26, SS_LEFT | SS_CENTERIMAGE, FALSE);
+
+        CreateWindowExW(0, L"BUTTON", L"OK",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            466, 414, 82, 30, h, (HMENU)(INT_PTR)IDOK, instance, NULL);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK) { DestroyWindow(h); return 0; }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void show_about(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = about_proc;
+    wc.hInstance = g_hinst;
+    wc.lpszClassName = ABOUT_CLASS;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+
+    if (!GetClassInfoW(g_hinst, ABOUT_CLASS, &wc))
+        RegisterClassW(&wc);
+
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        ABOUT_CLASS, L"About Certum Code Signing Manager",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT, 590, 500,
+        g_hwnd, NULL, g_hinst, NULL);
+    if (!dlg) return;
+    HICON appIcon = (HICON)LoadImageW(g_hinst, MAKEINTRESOURCEW(IDI_ICON1),
+        IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+    if (appIcon) {
+        SendMessageW(dlg, WM_SETICON, ICON_BIG, (LPARAM)appIcon);
+        SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)appIcon);
+    }
+
+    RECT owner, wr;
+    GetWindowRect(g_hwnd, &owner);
+    GetWindowRect(dlg, &wr);
+    int x = owner.left + ((owner.right - owner.left) - (wr.right - wr.left)) / 2;
+    int y = owner.top + ((owner.bottom - owner.top) - (wr.bottom - wr.top)) / 2;
+    SetWindowPos(dlg, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+
+    MSG msg;
+    while (IsWindow(dlg) && GetMessageW(&msg, NULL, 0, 0) > 0)
+    {
+        if (!IsDialogMessageW(dlg, &msg))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g_hwnd, TRUE);
+    SetActiveWindow(g_hwnd);
+}
+
+static void csv_write_field(FILE* f, const wchar_t* value)
+{
+    fputwc(L'"', f);
+    if (value)
+    {
+        for (const wchar_t* p = value; *p; ++p)
+        {
+            if (*p == L'"') fputwc(L'"', f);
+            /* Keep every record on one physical CSV line. */
+            if (*p == L'\r' || *p == L'\n' || *p == L'\t')
+            {
+                if (*p == L'\r' && p[1] == L'\n') ++p;
+                fputws(L" | ", f);
+            }
+            else
+                fputwc(*p, f);
+        }
+    }
+    fputwc(L'"', f);
+}
+
+static const wchar_t* result_file_name(const wchar_t* path);
+
+
+static BOOL archive_one_log(const wchar_t* fileName, const wchar_t* extension)
+{
+    static wchar_t source[PATH_CAP], archiveDir[PATH_CAP], destination[PATH_CAP];
+    if (!build_log_file_path(fileName, source, ARRAY_COUNT(source))) return FALSE;
+
+    DWORD attrs = GetFileAttributesW(source);
+    if (attrs == INVALID_FILE_ATTRIBUTES)
+        return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) return FALSE;
+
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExW(source, GetFileExInfoStandard, &data)) return FALSE;
+    ULARGE_INTEGER size;
+    size.HighPart = data.nFileSizeHigh; size.LowPart = data.nFileSizeLow;
+
+    SYSTEMTIME nowLocal, fileUtc, fileLocal;
+    GetLocalTime(&nowLocal);
+    if (!FileTimeToSystemTime(&data.ftLastWriteTime, &fileUtc) ||
+        !SystemTimeToTzSpecificLocalTime(NULL, &fileUtc, &fileLocal)) return FALSE;
+
+    BOOL monthChanged = fileLocal.wYear != nowLocal.wYear || fileLocal.wMonth != nowLocal.wMonth;
+    if (!monthChanged && size.QuadPart < LOG_MAX_BYTES) return TRUE;
+
+    if (swprintf_s(archiveDir, ARRAY_COUNT(archiveDir), L"%ls\\Archive", g_logFolder) < 0 ||
+        !ensure_directory(archiveDir)) return FALSE;
+
+    SYSTEMTIME stamp; GetLocalTime(&stamp);
+    const wchar_t* base = wcsstr(fileName, L"Release") ? L"CertumReleaseLog" : L"CertumTechnicalLog";
+    wchar_t baseName[180];
+    swprintf_s(baseName, ARRAY_COUNT(baseName), L"%ls_%04u-%02u-%02u_%02u-%02u-%02u.%ls",
+        base, stamp.wYear, stamp.wMonth, stamp.wDay, stamp.wHour, stamp.wMinute, stamp.wSecond, extension);
+    if (swprintf_s(destination, ARRAY_COUNT(destination), L"%ls\\%ls", archiveDir, baseName) < 0)
+        return FALSE;
+
+    for (unsigned suffix = 1; GetFileAttributesW(destination) != INVALID_FILE_ATTRIBUTES; ++suffix) {
+        if (suffix > 999) return FALSE;
+        swprintf_s(baseName, ARRAY_COUNT(baseName),
+            L"%ls_%04u-%02u-%02u_%02u-%02u-%02u_%u.%ls",
+            base, stamp.wYear, stamp.wMonth, stamp.wDay, stamp.wHour, stamp.wMinute, stamp.wSecond,
+            suffix, extension);
+        if (swprintf_s(destination, ARRAY_COUNT(destination), L"%ls\\%ls", archiveDir, baseName) < 0)
+            return FALSE;
+    }
+    return MoveFileExW(source, destination, MOVEFILE_WRITE_THROUGH);
+}
+
+static BOOL maintain_log_archive(void)
+{
+    static wchar_t archiveDir[PATH_CAP], pattern[PATH_CAP];
+    if (!ensure_log_folder()) return FALSE;
+    if (swprintf_s(archiveDir, ARRAY_COUNT(archiveDir), L"%ls\\Archive", g_logFolder) < 0 ||
+        !ensure_directory(archiveDir)) return FALSE;
+
+    if (!archive_one_log(L"CertumReleaseLog.csv", L"csv") ||
+        !archive_one_log(L"CertumTechnicalLog.txt", L"txt")) return FALSE;
+
+    if (swprintf_s(pattern, ARRAY_COUNT(pattern), L"%ls\\Certum*Log_*.*", archiveDir) < 0)
+        return FALSE;
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pattern, &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return GetLastError() == ERROR_FILE_NOT_FOUND;
+
+    FILETIME nowFt; GetSystemTimeAsFileTime(&nowFt);
+    ULARGE_INTEGER now, modified;
+    now.HighPart = nowFt.dwHighDateTime; now.LowPart = nowFt.dwLowDateTime;
+    const ULONGLONG retention = (ULONGLONG)LOG_RETENTION_DAYS * 24ULL * 60ULL * 60ULL * 10000000ULL;
+
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (_wcsnicmp(fd.cFileName, L"CertumReleaseLog_", 17) != 0 &&
+            _wcsnicmp(fd.cFileName, L"CertumTechnicalLog_", 19) != 0) continue;
+        modified.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        modified.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        if (now.QuadPart > modified.QuadPart && now.QuadPart - modified.QuadPart > retention) {
+            static wchar_t oldPath[PATH_CAP];
+            if (swprintf_s(oldPath, ARRAY_COUNT(oldPath), L"%ls\\%ls", archiveDir, fd.cFileName) >= 0)
+                DeleteFileW(oldPath);
+        }
+    } while (FindNextFileW(find, &fd));
+    FindClose(find);
+    return TRUE;
+}
+
+static BOOL log_result(const wchar_t* action, const wchar_t* file,
+    const wchar_t* signing, const wchar_t* verification,
+    const wchar_t* category, const wchar_t* detail)
+{
+    if (!maintain_log_archive()) return FALSE;
+
+    static wchar_t csvPath[PATH_CAP], techPath[PATH_CAP];
+    if (!build_log_file_path(L"CertumReleaseLog.csv", csvPath, ARRAY_COUNT(csvPath)) ||
+        !build_log_file_path(L"CertumTechnicalLog.txt", techPath, ARRAY_COUNT(techPath)))
+        return FALSE;
+
+    BOOL csvOK = FALSE, techOK = FALSE;
+    FILE* f = NULL;
+    if (_wfopen_s(&f, csvPath, L"a+, ccs=UTF-8") == 0 && f)
+    {
+        fseek(f, 0, SEEK_END);
+        if (ftell(f) == 0)
+            fputws(L"Date;Time;Operation;File;Signing;Verification;Error category;Error details\r\n", f);
+
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        wchar_t date[32], time[32];
+        swprintf_s(date, ARRAY_COUNT(date), L"%04u-%02u-%02u",
+            t.wYear, t.wMonth, t.wDay);
+        swprintf_s(time, ARRAY_COUNT(time), L"%02u:%02u:%02u",
+            t.wHour, t.wMinute, t.wSecond);
+
+        const wchar_t* fields[] = {
+            date, time, action, result_file_name(file), signing, verification,
+            category, (detail && detail[0]) ? detail : L""
+        };
+        for (int i = 0; i < (int)ARRAY_COUNT(fields); ++i)
+        {
+            if (i) fputwc(L';', f);
+            csv_write_field(f, fields[i]);
+        }
+        fputws(L"\r\n", f);
+        csvOK = (ferror(f) == 0);
+        if (fclose(f) != 0) csvOK = FALSE;
+    }
+
+    /* Preserve full paths and raw SignTool output in a separate diagnostic log. */
+    if (_wfopen_s(&f, techPath, L"a, ccs=UTF-8") == 0 && f)
+    {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        fwprintf(f,
+            L"[%04u-%02u-%02u %02u:%02u:%02u]\r\n"
+            L"Operation: %ls\r\nFile: %ls\r\nSigning: %ls\r\n"
+            L"Verification: %ls\r\nError category: %ls\r\n"
+            L"Technical details:\r\n%ls\r\n"
+            L"------------------------------------------------------------\r\n",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+            action ? action : L"", file ? file : L"",
+            signing ? signing : L"", verification ? verification : L"",
+            category ? category : L"", detail ? detail : L"");
+        techOK = (ferror(f) == 0);
+        if (fclose(f) != 0) techOK = FALSE;
+    }
+    return csvOK && techOK;
+}
+
+static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD* code)
+{
+    static wchar_t tool[PATH_CAP] = L"", cmd[PATH_CAP * 2] = L"";
+    DWORD used = 0;
+    BOOL readError = FALSE, outputTruncated = FALSE, timedOut = FALSE;
+
+    if (out && outcap) out[0] = L'\0';
+    if (code) *code = 1;
+    if (!args || !code || !out || outcap < 2) {
+        if (out && outcap) wcscpy_s(out, outcap, L"Invalid SignTool process arguments.");
+        return FALSE;
+    }
+
+    GetWindowTextW(g_tool, tool, (int)ARRAY_COUNT(tool));
+    DWORD attrs = tool[0] ? GetFileAttributesW(tool) : INVALID_FILE_ATTRIBUTES;
+    const wchar_t* toolName = wcsrchr(tool, L'\\');
+    toolName = toolName ? toolName + 1 : tool;
+    if (!tool[0] || _wcsicmp(toolName, L"signtool.exe") != 0) {
+        wcscpy_s(out, outcap, L"Invalid SignTool path. Select the actual signtool.exe file.");
+        return FALSE;
+    }
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        wcscpy_s(out, outcap, L"SignTool.exe was not found. Check the configured path.");
+        return FALSE;
+    }
+
+    int cmdLen = swprintf_s(cmd, ARRAY_COUNT(cmd), L"\"%ls\" %ls", tool, args);
+    if (cmdLen < 0 || (size_t)cmdLen >= ARRAY_COUNT(cmd)) {
+        wcscpy_s(out, outcap, L"SignTool command line is too long.");
+        return FALSE;
+    }
+
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE rd = NULL, wr = NULL;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        DWORD err = GetLastError();
+        swprintf_s(out, outcap, L"CreatePipe failed. Windows error: %lu", (unsigned long)err);
+        return FALSE;
+    }
+    if (!SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0)) {
+        DWORD err = GetLastError();
+        CloseHandle(rd); CloseHandle(wr);
+        swprintf_s(out, outcap, L"SetHandleInformation failed. Windows error: %lu", (unsigned long)err);
+        return FALSE;
+    }
+
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi;
+    ZeroMemory(&pi, sizeof(pi));
+    BOOL created = CreateProcessW(tool, cmd, NULL, NULL, TRUE,
+        CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    DWORD createError = created ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(wr);
+
+    if (!created) {
+        CloseHandle(rd);
+        swprintf_s(out, outcap, L"CreateProcess failed. Windows error: %lu", (unsigned long)createError);
+        return FALSE;
+    }
+
+    ULONGLONG startTick = GetTickCount64();
+    BOOL processDone = FALSE;
+    for (;;) {
+        DWORD available = 0;
+        if (!PeekNamedPipe(rd, NULL, 0, NULL, &available, NULL)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_BROKEN_PIPE) readError = TRUE;
+            break;
+        }
+
+        if (available > 0) {
+            char bytes[2048];
+            DWORD toRead = available < sizeof(bytes) ? available : (DWORD)sizeof(bytes);
+            DWORD got = 0;
+            if (!ReadFile(rd, bytes, toRead, &got, NULL)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_BROKEN_PIPE) readError = TRUE;
+                break;
+            }
+            if (got && used < outcap - 1) {
+                int room = (int)(outcap - used - 1);
+                int converted = MultiByteToWideChar(CP_UTF8, 0, bytes, (int)got, out + used, room);
+                if (!converted)
+                    converted = MultiByteToWideChar(CP_ACP, 0, bytes, (int)got, out + used, room);
+                if (converted > 0) {
+                    used += (DWORD)converted;
+                    out[used] = L'\0';
+                }
+                else outputTruncated = TRUE;
+            }
+            else if (got) outputTruncated = TRUE;
+        }
+
+        DWORD wait = WaitForSingleObject(pi.hProcess, 50);
+        if (wait == WAIT_OBJECT_0) {
+            processDone = TRUE;
+            if (available == 0) {
+                DWORD finalAvailable = 0;
+                if (!PeekNamedPipe(rd, NULL, 0, NULL, &finalAvailable, NULL) || finalAvailable == 0)
+                    break;
+            }
+        }
+        else if (wait == WAIT_FAILED) {
+            readError = TRUE;
+            break;
+        }
+
+        if (GetTickCount64() - startTick >= (ULONGLONG)SIGNTOOL_TIMEOUT_MS) {
+            timedOut = TRUE;
+            TerminateProcess(pi.hProcess, ERROR_TIMEOUT);
+            WaitForSingleObject(pi.hProcess, 5000);
+            break;
+        }
+    }
+
+    CloseHandle(rd);
+    if (timedOut) {
+        *code = ERROR_TIMEOUT;
+        if (wcslen(out) + 48 < outcap)
+            wcscat_s(out, outcap, L"\r\nSignTool timed out after 5 minutes.");
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return FALSE;
+    }
+
+    if (!processDone)
+        processDone = (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0);
+    if (!processDone && readError) {
+        TerminateProcess(pi.hProcess, ERROR_READ_FAULT);
+        WaitForSingleObject(pi.hProcess, 5000);
+        processDone = (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0);
+    }
+    if (!processDone || !GetExitCodeProcess(pi.hProcess, code)) {
+        DWORD err = processDone ? GetLastError() : ERROR_PROCESS_ABORTED;
+        if (!processDone) *code = ERROR_READ_FAULT;
+        if (wcslen(out) + 80 < outcap) {
+            wchar_t extra[112];
+            swprintf_s(extra, ARRAY_COUNT(extra),
+                L"\r\nUnable to obtain SignTool process exit status. Windows error: %lu",
+                (unsigned long)err);
+            wcscat_s(out, outcap, extra);
+        }
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return FALSE;
+    }
+
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (readError || outputTruncated) {
+        const wchar_t* note = readError ?
+            L"\r\nWarning: SignTool output capture was incomplete." :
+            L"\r\nNote: SignTool output was truncated in the display buffer.";
+        if (wcslen(out) + wcslen(note) < outcap) wcscat_s(out, outcap, note);
+    }
+    return TRUE;
+}
+
+static BOOL is_powershell_script(const wchar_t* path)
+{
+    const wchar_t* dot = path ? wcsrchr(path, L'.') : NULL;
+    return dot && _wcsicmp(dot, L".ps1") == 0;
+}
+
+static BOOL ps_quote(const wchar_t* input, wchar_t* output, size_t cch)
+{
+    size_t used = 0;
+    if (!input || !output || cch < 3) return FALSE;
+    output[used++] = L'\'';
+    for (const wchar_t* pch = input; *pch; ++pch) {
+        if (*pch == L'\'') {
+            if (used + 2 >= cch) return FALSE;
+            output[used++] = L'\'';
+            output[used++] = L'\'';
+        }
+        else {
+            if (used + 1 >= cch) return FALSE;
+            output[used++] = *pch;
+        }
+    }
+    if (used + 2 > cch) return FALSE;
+    output[used++] = L'\'';
+    output[used] = L'\0';
+    return TRUE;
+}
+
+/* PowerShell's Authenticode cmdlets handle .ps1 files; SignTool is for PE/CAB/MSI formats. */
+static BOOL run_powershell_authenticode(const wchar_t* filePath,
+    const wchar_t* thumbprint, const wchar_t* timestampUrl, BOOL sign,
+    wchar_t* output, DWORD outputCap, DWORD* exitCode)
+{
+    static wchar_t tempPath[MAX_PATH], scriptPath[MAX_PATH], command[PATH_CAP * 2];
+    static wchar_t quotedFile[PATH_CAP * 2], quotedThumb[128], quotedTimestamp[1024];
+    static wchar_t script[PATH_CAP * 4];
+    if (!filePath || !output || outputCap < 2 || !exitCode) return FALSE;
+    output[0] = L'\0';
+    *exitCode = ERROR_INVALID_PARAMETER;
+    if (!ps_quote(filePath, quotedFile, ARRAY_COUNT(quotedFile)) ||
+        !ps_quote(thumbprint ? thumbprint : L"", quotedThumb, ARRAY_COUNT(quotedThumb)) ||
+        !ps_quote(timestampUrl ? timestampUrl : L"", quotedTimestamp, ARRAY_COUNT(quotedTimestamp))) {
+        wcscpy_s(output, outputCap, L"PowerShell argument is too long.");
+        return FALSE;
+    }
+    if (!GetTempPathW(ARRAY_COUNT(tempPath), tempPath) ||
+        !GetTempFileNameW(tempPath, L"csm", 0, scriptPath)) {
+        wcscpy_s(output, outputCap, L"Could not create a temporary PowerShell script.");
+        return FALSE;
+    }
+    /* Replace the temporary .tmp placeholder with a .ps1 script path. */
+    DeleteFileW(scriptPath);
+    wchar_t* ext = wcsrchr(scriptPath, L'.');
+    if (!ext) { DeleteFileW(scriptPath); wcscpy_s(output, outputCap, L"Invalid temporary file name."); return FALSE; }
+    wcscpy_s(ext, ARRAY_COUNT(scriptPath) - (size_t)(ext - scriptPath), L".ps1");
+
+    const wchar_t* prefix =
+        L"$ErrorActionPreference='Stop'\r\n"
+        L"$p=";
+    const wchar_t* common =
+        L"\r\n$thumb=";
+    const wchar_t* verifyTail =
+        L"\r\n$fp=[System.Management.Automation.WildcardPattern]::Escape($p)\r\n"
+        L"$s=Get-AuthenticodeSignature -FilePath $fp\r\n"
+        L"if ($s.Status -ne 'Valid' -or -not $s.SignerCertificate) { exit 31 }\r\n"
+        L"if ($thumb -and $s.SignerCertificate -and $s.SignerCertificate.Thumbprint -ne $thumb) { exit 32 }\r\n"
+        L"exit 0\r\n";
+    const wchar_t* signTail =
+        L"\r\n$cert=Get-Item -LiteralPath ('Cert:\\CurrentUser\\My\\'+$thumb) -ErrorAction Stop\r\n"
+        L"if (-not $cert.HasPrivateKey) { exit 33 }\r\n"
+        L"$fp=[System.Management.Automation.WildcardPattern]::Escape($p)\r\n"
+        L"$before=Get-AuthenticodeSignature -FilePath $fp\r\n"
+        L"if ($before.Status -eq 'Valid' -and $before.SignerCertificate.Thumbprint -ne $thumb) { exit 34 }\r\n"
+        L"if ($before.Status -ne 'NotSigned' -and $before.Status -ne 'Valid') { exit 35 }\r\n"
+        L"$signed=Set-AuthenticodeSignature -FilePath $fp -Certificate $cert -TimestampServer ";
+    int n = swprintf_s(script, ARRAY_COUNT(script), L"%ls%ls%ls%ls%ls%ls%ls%ls",
+        prefix, quotedFile, common, quotedThumb,
+        sign ? signTail : verifyTail,
+        sign ? quotedTimestamp : L"", sign ? L" -HashAlgorithm SHA256\r\n" : L"", sign ?
+        L"if ($signed.Status -ne 'Valid') { exit 36 }\r\n$check=Get-AuthenticodeSignature -FilePath $fp\r\nif ($check.Status -ne 'Valid' -or $check.SignerCertificate.Thumbprint -ne $thumb) { exit 37 }\r\nexit 0\r\n" : L"");
+    if (n < 0 || (size_t)n >= ARRAY_COUNT(script)) {
+        DeleteFileW(scriptPath); wcscpy_s(output, outputCap, L"PowerShell script exceeded the supported size."); return FALSE;
+    }
+    HANDLE file = CreateFileW(scriptPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        DeleteFileW(scriptPath); wcscpy_s(output, outputCap, L"Could not write the temporary PowerShell script."); return FALSE;
+    }
+    /* Write UTF-16LE with BOM so Windows PowerShell 5.1 reads Unicode paths correctly. */
+    WORD bom = 0xFEFF;
+    DWORD written = 0;
+    BOOL writeOk = WriteFile(file, &bom, sizeof(bom), &written, NULL) && written == sizeof(bom);
+    DWORD bytes = (DWORD)(n * sizeof(wchar_t));
+    if (writeOk) writeOk = WriteFile(file, script, bytes, &written, NULL) && written == bytes;
+    CloseHandle(file);
+    if (!writeOk) { DeleteFileW(scriptPath); wcscpy_s(output, outputCap, L"Could not write the temporary PowerShell script completely."); return FALSE; }
+
+    if (swprintf_s(command, ARRAY_COUNT(command), L"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%ls\"", scriptPath) < 0) {
+        DeleteFileW(scriptPath); wcscpy_s(output, outputCap, L"PowerShell command line is too long."); return FALSE;
+    }
+    STARTUPINFOW si; PROCESS_INFORMATION pi;
+    ZeroMemory(&si, sizeof(si)); ZeroMemory(&pi, sizeof(pi)); si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    BOOL created = CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (!created) {
+        DWORD err = GetLastError(); DeleteFileW(scriptPath);
+        swprintf_s(output, outputCap, L"Could not start Windows PowerShell. Windows error: %lu", (unsigned long)err);
+        return FALSE;
+    }
+    DWORD wait = WaitForSingleObject(pi.hProcess, SIGNTOOL_TIMEOUT_MS);
+    BOOL ok = FALSE;
+    if (wait == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, exitCode)) {
+        ok = (*exitCode == 0);
+        if (ok) wcscpy_s(output, outputCap, sign ? L"PowerShell Authenticode signing completed and the signature was verified." : L"PowerShell Authenticode signature is valid.");
+        else {
+            const wchar_t* reason = L"PowerShell Authenticode operation failed.";
+            switch (*exitCode) {
+            case 31: reason = L"The PowerShell script does not have a valid Authenticode signature."; break;
+            case 32: reason = L"The script is signed by a different certificate."; break;
+            case 33: reason = L"The selected certificate does not expose an accessible private key."; break;
+            case 34: reason = L"The script is already signed by a different certificate; it was not modified."; break;
+            case 35: reason = L"The existing script signature is invalid or indeterminate; the file was not modified."; break;
+            case 36: reason = L"Set-AuthenticodeSignature did not return a valid signature."; break;
+            case 37: reason = L"Post-sign verification failed or the signer thumbprint did not match."; break;
+            }
+            wcscpy_s(output, outputCap, reason);
+        }
+    }
+    else if (wait == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, ERROR_TIMEOUT); *exitCode = ERROR_TIMEOUT;
+        wcscpy_s(output, outputCap, L"PowerShell Authenticode operation timed out after five minutes.");
+    }
+    else {
+        *exitCode = GetLastError();
+        wcscpy_s(output, outputCap, L"Could not obtain the PowerShell process result.");
+    }
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess); DeleteFileW(scriptPath);
+    return wait == WAIT_OBJECT_0 && ok;
+}
+
+static BOOL process_name_running(const wchar_t* exeName)
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return FALSE;
+    PROCESSENTRY32W entry; ZeroMemory(&entry, sizeof(entry)); entry.dwSize = sizeof(entry);
+    BOOL found = FALSE;
+    if (Process32FirstW(snapshot, &entry)) do {
+        if (_wcsicmp(entry.szExeFile, exeName) == 0) { found = TRUE; break; }
+    } while (Process32NextW(snapshot, &entry));
+    CloseHandle(snapshot);
+    return found;
+}
+
+/* Hae varmenne ja tarkista yksityisen avaimen tarjoaja ilman PIN-kyselyä.
+   Hiljainen tarkistus ei todista, että älykortin PIN tai SimplySign-istunto
+   olisi käytettävissä allekirjoitushetkellä. */
+static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
+    wchar_t* providerName, size_t providerCch, BOOL* privateKeyAvailable,
+    BOOL* isCng)
+{
+    BYTE hash[20];
+    HCERTSTORE store = NULL;
+    PCCERT_CONTEXT cert = NULL;
+    HCRYPTPROV_OR_NCRYPT_KEY_HANDLE keyHandle = 0;
+    NCRYPT_PROV_HANDLE providerHandle = 0;
+    DWORD keySpec = 0;
+    BOOL callerFree = FALSE;
+    BOOL acquired = FALSE;
+    BOOL result = FALSE;
+
+    if (!providerName || providerCch == 0 || !privateKeyAvailable || !isCng)
+        return FALSE;
+    providerName[0] = L'\0';
+    *privateKeyAvailable = FALSE;
+    *isCng = FALSE;
+    if (!parse_sha1(thumbprint, hash)) return FALSE;
+
+    store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+        CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_OPEN_EXISTING_FLAG |
+        CERT_STORE_READONLY_FLAG, L"MY");
+    if (!store) return FALSE;
+
+    CRYPT_HASH_BLOB blob;
+    blob.cbData = sizeof(hash);
+    blob.pbData = hash;
+    cert = CertFindCertificateInStore(store,
+        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
+        CERT_FIND_SHA1_HASH, &blob, NULL);
+    if (!cert) goto cleanup;
+
+    result = TRUE;
+    if (!CryptAcquireCertificatePrivateKey(cert,
+        CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_COMPARE_KEY_FLAG,
+        NULL, &keyHandle, &keySpec, &callerFree)) {
+        StringCchCopyW(providerName, providerCch,
+            L"Private key not available without user interaction");
+        goto cleanup;
+    }
+
+    *privateKeyAvailable = TRUE;
+    acquired = TRUE;
+    if (keySpec == CERT_NCRYPT_KEY_SPEC) {
+        DWORD cbProvider = 0;
+        DWORD cbName = 0;
+        SECURITY_STATUS nst;
+        *isCng = TRUE;
+        /* Hae ensin avaimen KSP-kahva ja sen jälkeen KSP:n nimi.
+           Providerin nimi ei ole avaimen "Provider Name" -ominaisuus. */
+        nst = NCryptGetProperty((NCRYPT_HANDLE)keyHandle,
+            L"Provider Handle", (PBYTE)&providerHandle,
+            sizeof(providerHandle), &cbProvider, 0);
+        if (nst == ERROR_SUCCESS && providerHandle) {
+            nst = NCryptGetProperty(providerHandle, L"Name", NULL, 0,
+                &cbName, 0);
+            if (nst == ERROR_SUCCESS && cbName >= sizeof(wchar_t) &&
+                cbName <= providerCch * sizeof(wchar_t)) {
+                nst = NCryptGetProperty(providerHandle, L"Name",
+                    (PBYTE)providerName, (DWORD)(providerCch * sizeof(wchar_t)),
+                    &cbName, 0);
+            }
+        }
+        if (nst != ERROR_SUCCESS || !providerName[0]) {
+            StringCchCopyW(providerName, providerCch,
+                L"CNG provider (name unavailable)");
+        }
+        if (providerHandle) {
+            NCryptFreeObject(providerHandle);
+            providerHandle = 0;
+        }
+    }
+    else {
+        DWORD cb = (DWORD)(providerCch * sizeof(wchar_t));
+        if (!CryptGetProvParam((HCRYPTPROV)keyHandle, PP_NAME,
+            (BYTE*)providerName, &cb, 0) || !providerName[0]) {
+            StringCchCopyW(providerName, providerCch,
+                L"CryptoAPI provider (name unavailable)");
+        }
+    }
+
+cleanup:
+    if (acquired && callerFree) {
+        if (keySpec == CERT_NCRYPT_KEY_SPEC)
+            NCryptFreeObject((NCRYPT_HANDLE)keyHandle);
+        else
+            CryptReleaseContext((HCRYPTPROV)keyHandle, 0);
+    }
+    if (cert) CertFreeCertificateContext(cert);
+    if (store) CertCloseStore(store, 0);
+    return result;
+}
+
+/* Tarkista SimplySignin Windows-komponenttien rekisteröinnit ja tiedostot.
+   Havaitseminen ei yksin todista, että käyttäjäistunto tai pilviyhteys toimii. */
+static BOOL registry_string_value_exists(HKEY root, const wchar_t* subKey,
+    const wchar_t* valueName, wchar_t* value, size_t valueCch)
+{
+    DWORD type = 0;
+    DWORD bytes;
+    LONG rc;
+    if (!value || valueCch == 0 || valueCch > MAXDWORD / sizeof(wchar_t))
+        return FALSE;
+    value[0] = L'\0';
+    bytes = (DWORD)(valueCch * sizeof(wchar_t));
+    rc = RegGetValueW(root, subKey, valueName,
+        RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type, value, &bytes);
+    if (rc != ERROR_SUCCESS) {
+        value[0] = L'\0';
+        return FALSE;
+    }
+    value[valueCch - 1] = L'\0';
+    return value[0] != L'\0';
+}
+
+static BOOL file_exists_w(const wchar_t* path)
+{
+    DWORD attrs = GetFileAttributesW(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static BOOL system_dll_exists(const wchar_t* dllName, wchar_t* fullPath, size_t pathCch)
+{
+    UINT n;
+    if (!fullPath || pathCch == 0) return FALSE;
+    fullPath[0] = L'\0';
+    n = GetSystemDirectoryW(fullPath, (UINT)pathCch);
+    if (n == 0 || n >= pathCch) return FALSE;
+    if (FAILED(StringCchCatW(fullPath, pathCch, L"\\")) ||
+        FAILED(StringCchCatW(fullPath, pathCch, dllName))) {
+        fullPath[0] = L'\0';
+        return FALSE;
+    }
+    return file_exists_w(fullPath);
+}
+
+static BOOL text_contains_simplysign(const wchar_t* value)
+{
+    return value && wcsstr(value, L"SimplySign") != NULL;
+}
+
+/* Tarkista Windowsin älykorttipalvelun kautta lukijat ja kortin läsnäolo.
+   Tämä ei lue PIN-koodia eikä yritä käyttää kortin yksityistä avainta. */
+static void get_smartcard_reader_status(wchar_t* readerStatus, size_t readerStatusCch,
+    wchar_t* cardStatus, size_t cardStatusCch)
+{
+    SCARDCONTEXT context = 0;
+    LONG rc;
+    DWORD chars = 0;
+    wchar_t readers[4096];
+    BOOL readerFound = FALSE;
+    BOOL cardFound = FALSE;
+    BOOL cardStateUnknown = FALSE;
+
+    if (!readerStatus || readerStatusCch == 0 || !cardStatus || cardStatusCch == 0)
+        return;
+    StringCchCopyW(readerStatus, readerStatusCch, L"Not checked");
+    StringCchCopyW(cardStatus, cardStatusCch, L"Not checked");
+
+    rc = SCardEstablishContext(SCARD_SCOPE_USER, NULL, NULL, &context);
+    if (rc != SCARD_S_SUCCESS) {
+        StringCchCopyW(readerStatus, readerStatusCch,
+            rc == SCARD_E_NO_SERVICE ? L"Smart Card service not running" : L"Status unavailable");
+        StringCchCopyW(cardStatus, cardStatusCch, L"Unknown");
+        return;
+    }
+
+    rc = SCardListReadersW(context, NULL, NULL, &chars);
+    if (rc == SCARD_E_NO_READERS_AVAILABLE || chars <= 1) {
+        StringCchCopyW(readerStatus, readerStatusCch, L"No reader detected");
+        StringCchCopyW(cardStatus, cardStatusCch, L"Not available (no reader)");
+        SCardReleaseContext(context);
+        return;
+    }
+    if (rc != SCARD_S_SUCCESS || chars > ARRAY_COUNT(readers)) {
+        StringCchCopyW(readerStatus, readerStatusCch, L"Reader enumeration failed");
+        StringCchCopyW(cardStatus, cardStatusCch, L"Unknown");
+        SCardReleaseContext(context);
+        return;
+    }
+
+    ZeroMemory(readers, sizeof(readers));
+    rc = SCardListReadersW(context, NULL, readers, &chars);
+    if (rc != SCARD_S_SUCCESS) {
+        StringCchCopyW(readerStatus, readerStatusCch, L"Reader enumeration failed");
+        StringCchCopyW(cardStatus, cardStatusCch, L"Unknown");
+        SCardReleaseContext(context);
+        return;
+    }
+
+    for (wchar_t* reader = readers; *reader; reader += wcslen(reader) + 1) {
+        SCARDHANDLE card = 0;
+        DWORD protocol = 0;
+        LONG connectRc;
+        readerFound = TRUE;
+        connectRc = SCardConnectW(context, reader, SCARD_SHARE_SHARED,
+            SCARD_PROTOCOL_T0 | SCARD_PROTOCOL_T1, &card, &protocol);
+        if (connectRc == SCARD_S_SUCCESS) {
+            cardFound = TRUE;
+            SCardDisconnect(card, SCARD_LEAVE_CARD);
+            break;
+        }
+        if (connectRc == SCARD_E_NO_SMARTCARD) {
+            /* Lukija on olemassa, mutta tässä lukijassa ei ole korttia. */
+        }
+        else {
+            /* Esim. lukija käytössä toisessa prosessissa tai kortin tila ei selviä. */
+            cardStateUnknown = TRUE;
+        }
+    }
+
+    StringCchCopyW(readerStatus, readerStatusCch,
+        readerFound ? L"Detected" : L"No reader detected");
+    if (cardFound)
+        StringCchCopyW(cardStatus, cardStatusCch, L"Card detected");
+    else if (readerFound && !cardStateUnknown)
+        StringCchCopyW(cardStatus, cardStatusCch, L"No card inserted");
+    else
+        StringCchCopyW(cardStatus, cardStatusCch, L"Could not determine");
+
+    SCardReleaseContext(context);
+}
+
+static void refresh_certificate_source_status(void)
+{
+    static wchar_t thumb[128];
+    wchar_t provider[256] = L"Not checked";
+    wchar_t readerStatus[128] = L"Not checked";
+    wchar_t cardStatus[128] = L"Not checked";
+    wchar_t report[2048];
+    wchar_t kspImage[512] = L"";
+    wchar_t cspImage[512] = L"";
+    wchar_t pkcsPath[512] = L"";
+    wchar_t kspPath[512] = L"";
+    wchar_t cspPath[512] = L"";
+    BOOL privateKeyAvailable = FALSE;
+    BOOL isCng = FALSE;
+    BOOL kspRegistered, cspRegistered;
+    BOOL pkcsFound, kspDllFound, cspDllFound;
+    BOOL simplySignProcess;
+    BOOL certPresent;
+    const wchar_t* keyState;
+    const wchar_t* preference;
+
+    GetWindowTextW(g_cert, thumb, (int)ARRAY_COUNT(thumb));
+    certPresent = get_certificate_provider_info(thumb, provider,
+        ARRAY_COUNT(provider), &privateKeyAvailable, &isCng);
+    get_smartcard_reader_status(readerStatus, ARRAY_COUNT(readerStatus),
+        cardStatus, ARRAY_COUNT(cardStatus));
+
+    simplySignProcess = process_name_running(L"SimplySign.exe") ||
+        process_name_running(L"SimplySignDesktop.exe") ||
+        process_name_running(L"SimplySign.Desktop.exe");
+
+    kspRegistered = registry_string_value_exists(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Providers\\SimplySign KSP\\UM",
+        L"Image", kspImage, ARRAY_COUNT(kspImage));
+    cspRegistered = registry_string_value_exists(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\SimplySign CSP",
+        L"Image Path", cspImage, ARRAY_COUNT(cspImage));
+
+    pkcsFound = system_dll_exists(L"SimplySignPKCS.dll", pkcsPath, ARRAY_COUNT(pkcsPath));
+    kspDllFound = system_dll_exists(L"SimplySignKSP.dll", kspPath, ARRAY_COUNT(kspPath));
+    cspDllFound = system_dll_exists(L"SimplySignCSP.dll", cspPath, ARRAY_COUNT(cspPath));
+
+    preference = g_certificateSource == 1 ? L"Physical Card" :
+        (g_certificateSource == 2 ? L"SimplySign (Cloud)" : L"Auto Detect");
+    keyState = !certPresent ? L"Not checked (certificate missing)" :
+        (privateKeyAvailable ? L"Opened silently (no PIN prompt)" :
+            L"Could not open silently; PIN/login may be required");
+
+    /* Keep the main window concise. Full provider/module data is available on demand. */
+    swprintf_s(g_certSourceDetails, ARRAY_COUNT(g_certSourceDetails),
+        L"Expected provider: %ls\r\n"
+        L"Certificate: %ls\r\n"
+        L"Smart card reader: %ls\r\n"
+        L"Smart card: %ls\r\n"
+        L"Private key (silent check): %ls\r\n"
+        L"Key provider: %ls\r\n"
+        L"SimplySign Desktop: %ls\r\n"
+        L"SimplySign KSP registration: %ls\r\n"
+        L"SimplySign CSP registration: %ls\r\n"
+        L"SimplySign DLLs - PKCS: %ls | KSP: %ls | CSP: %ls\r\n\r\n"
+        L"Provider diagnostics are indicative only. They do not prove that a user is signed in, that a cloud key is reachable, or that signing will succeed.",
+        preference, certPresent ? L"Found" : L"Not found",
+        readerStatus, cardStatus, keyState,
+        certPresent ? provider : L"Unknown",
+        simplySignProcess ? L"Detected" : L"Not detected",
+        kspRegistered ? L"Registered" : L"Not registered",
+        cspRegistered ? L"Registered" : L"Not registered",
+        pkcsFound ? L"Found" : L"Not found",
+        kspDllFound ? L"Found" : L"Not found",
+        cspDllFound ? L"Found" : L"Not found");
+
+    if (g_certificateSource == 1) {
+        if (!certPresent)
+            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate not found. Check that the Certum card is inserted and the certificate SHA-1 is correct.");
+        else if (privateKeyAvailable)
+            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found. The private key is available without a PIN prompt. The signing operation will confirm card access.");
+        else
+            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found. A PIN or card confirmation may be required when signing.");
+    }
+    else if (g_certificateSource == 2) {
+        if (!certPresent)
+            StringCchCopyW(report, ARRAY_COUNT(report), L"Cloud certificate not found. Sign in to SimplySign and check that the certificate is available in Windows.");
+        else if (text_contains_simplysign(provider))
+            StringCchCopyW(report, ARRAY_COUNT(report), L"SimplySign certificate found. Make sure SimplySign is signed in; cloud-key access will be checked during signing.");
+        else
+            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found, but Windows does not identify its key provider as SimplySign. The provider preference does not switch the certificate's key provider.");
+    }
+    else {
+        if (!certPresent)
+            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate not found. Check the SHA-1 thumbprint and Windows certificate store.");
+        else if (privateKeyAvailable)
+            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found. Windows opened its private key without prompting. The signing operation will confirm actual key access.");
+        else
+            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found. A PIN or provider sign-in may be required when signing.");
+    }
+    if (g_certSourceStatus) SetWindowTextW(g_certSourceStatus, report);
+
+    if (!certPresent)
+        status(L"Certificate not found. Check the configured SHA-1 thumbprint and selected provider.");
+    else if (!privateKeyAvailable)
+        status(L"Certificate found. Private-key access may require a PIN or provider sign-in during signing.");
+    else
+        status(L"Certificate found. Continue with signing to verify that the private key is accessible.");
+}
+
+/* Tarkista valitun varmenteen tarjoaja ennen allekirjoitusta.
+   Windows käyttää varmenteeseen sidottua CSP/KSP-palvelua; tämä valinta ei
+   vaihda yksityisen avaimen tarjoajaa. Epäselvässä tilanteessa käyttäjä saa
+   jatkaa tietoisesti, koska SimplySign voi vaatia kirjautumisen/PIN-vahvistuksen. */
+static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
+{
+    wchar_t provider[256] = L"";
+    BOOL privateKeyAvailable = FALSE;
+    BOOL isCng = FALSE;
+    BOOL certFound;
+    BOOL isSimplySign;
+    const wchar_t* expected;
+    wchar_t message[1024];
+
+    if (g_certificateSource == 0)
+        return TRUE; /* Auto: käytä SHA-1:llä yksilöityä Windows-varmennetta. */
+
+    certFound = get_certificate_provider_info(thumbprint, provider,
+        ARRAY_COUNT(provider), &privateKeyAvailable, &isCng);
+    if (!certFound) {
+        MessageBoxW(g_hwnd,
+            L"The configured certificate was not found in Current User\\Personal (MY).\r\n\r\n"
+            L"Refresh the certificate status and check the SHA-1 thumbprint before signing.",
+            L"Certificate provider check", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
+    isSimplySign = text_contains_simplysign(provider);
+    expected = g_certificateSource == 2 ? L"SimplySign (Cloud)" : L"Physical Card";
+
+    if (privateKeyAvailable && g_certificateSource == 2 && isSimplySign)
+        return TRUE;
+    if (privateKeyAvailable && g_certificateSource == 1 && !isSimplySign &&
+        provider[0] && !wcsstr(provider, L"unavailable") &&
+        !wcsstr(provider, L"Unknown"))
+        return TRUE;
+
+    if (!privateKeyAvailable) {
+        swprintf_s(message, ARRAY_COUNT(message),
+            L"Expected provider: %ls\r\n"
+            L"Windows provider: %ls\r\n\r\n"
+            L"Windows could not open the private key silently. A card PIN prompt or SimplySign login may still be required.\r\n\r\n"
+            L"Continue and let the signing operation test access to the private key?",
+            expected, provider[0] ? provider : L"Not identified");
+    }
+    else {
+        swprintf_s(message, ARRAY_COUNT(message),
+            L"Expected provider: %ls\r\n"
+            L"Windows provider: %ls\r\n\r\n"
+            L"The provider name does not confirm the selected source. The certificate is still selected by its SHA-1 thumbprint, and Windows uses the provider associated with that certificate.\r\n\r\n"
+            L"Continue anyway?",
+            expected, provider[0] ? provider : (isCng ? L"Unknown CNG provider" : L"Unknown CryptoAPI provider"));
+    }
+
+    return MessageBoxW(g_hwnd, message, L"Certificate provider confirmation",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+}
+
+static BOOL is_signable_file(const wchar_t* path)
+{
+    if (!path || !path[0]) return FALSE;
+
+    /* Find the file name first so dots in directory names are ignored. */
+    const wchar_t* fileName = path;
+    const wchar_t* backslash = wcsrchr(path, L'\\');
+    const wchar_t* slash = wcsrchr(path, L'/');
+    if (backslash && (!slash || backslash > slash)) fileName = backslash + 1;
+    else if (slash) fileName = slash + 1;
+
+    if (!fileName[0]) return FALSE;
+
+    const wchar_t* dot = wcsrchr(fileName, L'.');
+    if (!dot || dot == fileName) return FALSE;
+
+    return _wcsicmp(dot, L".exe") == 0 || _wcsicmp(dot, L".dll") == 0 ||
+        _wcsicmp(dot, L".msi") == 0 || _wcsicmp(dot, L".sys") == 0 ||
+        _wcsicmp(dot, L".ocx") == 0 || _wcsicmp(dot, L".cab") == 0 ||
+        _wcsicmp(dot, L".ps1") == 0;
+}
+
+/* Add supported files from one folder level only; subfolders are not traversed. */
+static void add_folder_files(const wchar_t* folder, FILE_ADD_COUNTS* counts)
+{
+    if (!folder || !folder[0]) { if (counts) ++counts->invalid; return; }
+
+    DWORD attrs = GetFileAttributesW(folder);
+    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (counts) ++counts->invalid;
+        return;
+    }
+
+    static wchar_t pattern[PATH_CAP];
+    if (swprintf_s(pattern, ARRAY_COUNT(pattern), L"%ls\\*", folder) < 0) {
+        if (counts) ++counts->invalid;
+        return;
+    }
+
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW(pattern, &data);
+    if (find == INVALID_HANDLE_VALUE) {
+        if (counts) ++counts->invalid;
+        return;
+    }
+
+    UINT entryCount = 0;
+    UINT supportedCandidates = 0;
+
+    do {
+        /* Ignore the standard current-directory and parent-directory entries. */
+        if (wcscmp(data.cFileName, L".") == 0 ||
+            wcscmp(data.cFileName, L"..") == 0)
+            continue;
+
+        ++entryCount;
+
+        /* Folder scanning is intentionally limited to the selected folder level. */
+        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+
+        if (!is_signable_file(data.cFileName))
+            continue;
+
+        ++supportedCandidates;
+        static wchar_t full[PATH_CAP];
+        if (swprintf_s(full, ARRAY_COUNT(full), L"%ls\\%ls", folder, data.cFileName) < 0) {
+            if (counts) ++counts->invalid;
+            continue;
+        }
+        add_one_file(full, counts);
+    } while (FindNextFileW(find, &data));
+
+    DWORD findError = GetLastError();
+    FindClose(find);
+
+    if (findError != ERROR_NO_MORE_FILES) {
+        if (counts) ++counts->invalid;
+        return;
+    }
+
+    /* Report truly empty folders separately from folders containing unsupported files. */
+    if (counts && entryCount == 0) {
+        ++counts->emptyFolders;
+    }
+    else if (counts && supportedCandidates == 0) {
+        ++counts->noSupportedFiles;
+    }
+}
+
+static void show_add_counts(const wchar_t* operation, const FILE_ADD_COUNTS* counts)
+{
+    wchar_t message[448];
+    if (counts->emptyFolders == 1 && counts->added == 0 &&
+        counts->duplicates == 0 && counts->noSupportedFiles == 0 &&
+        counts->invalid == 0 && counts->limit == 0) {
+        swprintf_s(message, ARRAY_COUNT(message),
+            L"No files were added.\r\nThe selected folder is empty.\r\n\r\nTotal: %d/%d",
+            g_count, MAX_FILES);
+        status(L"No files added: the selected folder is empty.");
+        MessageBoxW(g_hwnd, message, L"Empty folder", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    swprintf_s(message, ARRAY_COUNT(message),
+        L"%ls\r\nAdded: %u | Duplicates: %u | Empty folders: %u | No supported files: %u | Invalid/unavailable: %u | Limit: %u | Total: %d/%d",
+        operation, counts->added, counts->duplicates, counts->emptyFolders,
+        counts->noSupportedFiles, counts->invalid, counts->limit, g_count, MAX_FILES);
+    status(message);
+    if (counts->invalid || counts->limit || counts->emptyFolders || counts->noSupportedFiles)
+        MessageBoxW(g_hwnd, message, L"File selection results", MB_OK | MB_ICONWARNING);
+}
+
+static void add_folder(void)
+{
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = g_hwnd;
+    bi.lpszTitle = L"Select a folder containing files to sign or verify";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX;
+
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return;
+
+    static wchar_t folder[PATH_CAP] = L"";
+    BOOL gotPath = SHGetPathFromIDListW(pidl, folder);
+    CoTaskMemFree(pidl);
+    if (!gotPath || !folder[0]) return;
+
+    FILE_ADD_COUNTS counts = { 0 };
+    add_folder_files(folder, &counts);
+    wcscpy_s(g_lastFolder, ARRAY_COUNT(g_lastFolder), folder);
+    save_settings();
+    show_add_counts(L"Folder scan complete (subfolders were not scanned).", &counts);
+}
+
+static void add_files(void)
+{
+    /* The common dialog may return one path or a double-NUL multi-string. */
+    static wchar_t buf[PATH_CAP * 8];
+    ZeroMemory(buf, sizeof(buf));
+    OPENFILENAMEW o = { 0 };
+    o.lStructSize = sizeof(o); o.hwndOwner = g_hwnd;
+    o.lpstrFilter = L"Signable files (*.exe;*.dll;*.msi;*.sys;*.ocx;*.cab;*.ps1)\0*.exe;*.dll;*.msi;*.sys;*.ocx;*.cab;*.ps1\0All files (*.*)\0*.*\0";
+    o.lpstrFile = buf; o.nMaxFile = (DWORD)ARRAY_COUNT(buf);
+    o.lpstrInitialDir = g_lastFolder[0] ? g_lastFolder : NULL;
+    o.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    o.lpstrTitle = L"Select files to sign or verify";
+    if (!GetOpenFileNameW(&o)) return;
+
+    FILE_ADD_COUNTS counts = { 0 };
+    const size_t capacity = ARRAY_COUNT(buf);
+    size_t firstLen = 0;
+    while (firstLen < capacity && buf[firstLen] != L'\0')
+        ++firstLen;
+    if (firstLen == 0 || firstLen >= capacity) {
+        ++counts.invalid;
+        show_add_counts(L"File selection could not be parsed.", &counts);
+        return;
+    }
+
+    /* The bounded scan above found the terminator; make it explicit for analysis. */
+    buf[firstLen] = L'\0';
+
+    size_t offset = firstLen + 1;
+    if (offset >= capacity || buf[offset] == L'\0') {
+        static wchar_t folder[PATH_CAP];
+        if (firstLen >= ARRAY_COUNT(folder) ||
+            wcscpy_s(folder, ARRAY_COUNT(folder), buf) != 0) {
+            ++counts.invalid;
+        }
+        else {
+            wchar_t* slash = wcsrchr(folder, L'\\');
+            if (slash) *slash = L'\0';
+            add_one_file(buf, &counts);
+            if (folder[0]) wcscpy_s(g_lastFolder, ARRAY_COUNT(g_lastFolder), folder);
+        }
+    }
+    else {
+        static wchar_t folder[PATH_CAP];
+        if (firstLen >= ARRAY_COUNT(folder) ||
+            wcscpy_s(folder, ARRAY_COUNT(folder), buf) != 0) {
+            ++counts.invalid;
+        }
+        else {
+            wcscpy_s(g_lastFolder, ARRAY_COUNT(g_lastFolder), folder);
+            size_t pos = offset;
+            BOOL terminated = FALSE;
+            while (pos < capacity) {
+                size_t remaining = capacity - pos;
+                size_t nameLen = 0;
+                while (nameLen < remaining && buf[pos + nameLen] != L'\0')
+                    ++nameLen;
+                if (nameLen == 0) {
+                    terminated = TRUE;
+                    break;
+                }
+                if (nameLen >= remaining) {
+                    ++counts.invalid;
+                    break;
+                }
+
+                static wchar_t full[PATH_CAP];
+                int written = swprintf_s(full, ARRAY_COUNT(full),
+                    L"%ls\\%ls", folder, buf + pos);
+                if (written < 0) ++counts.invalid;
+                else add_one_file(full, &counts);
+                pos += nameLen + 1;
+            }
+            if (!terminated) ++counts.invalid;
+        }
+    }
+
+    save_settings();
+    wchar_t message[320];
+    swprintf_s(message, ARRAY_COUNT(message),
+        L"Added: %u | Duplicates skipped: %u | Invalid/unavailable: %u | Limit reached: %u | Total: %d/%d",
+        counts.added, counts.duplicates, counts.invalid, counts.limit, g_count, MAX_FILES);
+    status(message);
+    if (counts.invalid || counts.limit)
+        MessageBoxW(g_hwnd, message, L"File selection results", MB_OK | MB_ICONWARNING);
+}
+
+static void get_log_path(wchar_t* path, size_t cch)
+{
+    if (!build_log_file_path(L"CertumReleaseLog.csv", path, cch) && path && cch)
+        path[0] = L'\0';
+}
+
+static void apply_token_color(HWND edit, const wchar_t* token, COLORREF color)
+{
+    FINDTEXTEXW findText;
+    LONG searchFrom = 0;
+
+    if (!edit || !token) return;
+
+    for (;;)
+    {
+        ZeroMemory(&findText, sizeof(findText));
+        findText.chrg.cpMin = searchFrom;
+        findText.chrg.cpMax = -1;
+        findText.lpstrText = (wchar_t*)token;
+
+        LONG found = (LONG)SendMessageW(edit, EM_FINDTEXTEXW,
+            (WPARAM)FR_DOWN, (LPARAM)&findText);
+        if (found < 0) break;
+
+        CHARRANGE range = findText.chrgText;
+        SendMessageW(edit, EM_EXSETSEL, 0, (LPARAM)&range);
+
+        CHARFORMAT2W format;
+        ZeroMemory(&format, sizeof(format));
+        format.cbSize = sizeof(format);
+        format.dwMask = CFM_COLOR | CFM_BOLD;
+        format.crTextColor = color;
+        format.dwEffects = CFE_BOLD;
+        SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&format);
+
+        searchFrom = range.cpMax;
+        if (searchFrom <= found) break;
+    }
+}
+
+static void apply_result_colors(HWND edit)
+{
+    if (!edit) return;
+
+    /*
+       Search the actual Rich Edit control text. Rich Edit normalizes CRLF
+       line endings, so offsets calculated from the original source string
+       can drift and color only part of a status token.
+    */
+    apply_token_color(edit, L"[SUCCESS]", RGB(0, 128, 0));
+    apply_token_color(edit, L"[FAILED]", RGB(190, 0, 0));
+
+    CHARRANGE caret = { 0, 0 };
+    SendMessageW(edit, EM_EXSETSEL, 0, (LPARAM)&caret);
+}
+
+static LRESULT CALLBACK result_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m)
+    {
+    case WM_CREATE:
+    {
+        HINSTANCE hi = (HINSTANCE)GetWindowLongPtrW(h, GWLP_HINSTANCE);
+        CreateWindowExW(0, L"STATIC", L"Operation results",
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            18, 14, 720, 24, h, NULL, hi, NULL);
+
+        HWND edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"RICHEDIT50W",
+            g_resultText ? g_resultText : L"No result details.",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_LEFT | ES_MULTILINE |
+            ES_AUTOVSCROLL | ES_READONLY,
+            18, 44, 744, 390, h, (HMENU)(INT_PTR)ID_RESULT_EDIT, hi, NULL);
+        apply_result_colors(edit);
+
+        CreateWindowExW(0, L"BUTTON", L"Copy details",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            18, 446, 112, 30, h, (HMENU)(INT_PTR)ID_RESULT_COPY, hi, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Open log folder",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            140, 446, 126, 30, h, (HMENU)(INT_PTR)ID_RESULT_LOG, hi, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Close",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+            680, 446, 82, 30, h, (HMENU)(INT_PTR)ID_RESULT_CLOSE, hi, NULL);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp))
+        {
+        case ID_RESULT_COPY:
+        {
+            HWND edit = GetDlgItem(h, ID_RESULT_EDIT);
+            int len = GetWindowTextLengthW(edit);
+            HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, ((SIZE_T)len + 1) * sizeof(wchar_t));
+            if (mem)
+            {
+                wchar_t* dst = (wchar_t*)GlobalLock(mem);
+                if (dst)
+                {
+                    GetWindowTextW(edit, dst, len + 1);
+                    GlobalUnlock(mem);
+                    if (OpenClipboard(h))
+                    {
+                        EmptyClipboard();
+                        SetClipboardData(CF_UNICODETEXT, mem);
+                        CloseClipboard();
+                    }
+                    else GlobalFree(mem);
+                }
+                else GlobalFree(mem);
+            }
+            return 0;
+        }
+        case ID_RESULT_LOG:
+            open_log_folder(h);
+            return 0;
+        case ID_RESULT_CLOSE:
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void show_results(void)
+{
+    if (!g_richEditModule)
+        g_richEditModule = LoadLibraryW(L"Msftedit.dll");
+    static const wchar_t cls[] = L"CertumCSMResults";
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = result_proc;
+    wc.hInstance = g_hinst;
+    wc.lpszClassName = cls;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    if (!GetClassInfoW(g_hinst, cls, &wc)) RegisterClassW(&wc);
+
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME,
+        cls, L"Signing and verification results",
+        WS_CAPTION | WS_SYSMENU | WS_POPUP,
+        CW_USEDEFAULT, CW_USEDEFAULT, 800, 530,
+        g_hwnd, NULL, g_hinst, NULL);
+    if (!dlg) return;
+
+    RECT owner, wr;
+    GetWindowRect(g_hwnd, &owner);
+    GetWindowRect(dlg, &wr);
+    SetWindowPos(dlg, NULL,
+        owner.left + ((owner.right - owner.left) - (wr.right - wr.left)) / 2,
+        owner.top + ((owner.bottom - owner.top) - (wr.bottom - wr.top)) / 2,
+        0, 0, SWP_NOSIZE | SWP_NOZORDER);
+
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    MSG msg;
+    while (IsWindow(dlg) && GetMessageW(&msg, NULL, 0, 0) > 0)
+    {
+        if (!IsDialogMessageW(dlg, &msg))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g_hwnd, TRUE);
+    SetActiveWindow(g_hwnd);
+}
+
+static void append_result(wchar_t* buffer, size_t capacity, size_t* used,
+    const wchar_t* text)
+{
+    if (*used >= capacity - 1) return;
+    int n = _snwprintf_s(buffer + *used, capacity - *used, _TRUNCATE, L"%ls", text);
+    if (n > 0) *used += (size_t)n;
+}
+
+static const wchar_t* classify_signtool_error(const wchar_t* output, DWORD exitCode,
+    BOOL launched)
+{
+    if (output && wcsstr(output, L"Signing skipped: the file already has a signature from a different certificate"))
+        return L"Existing signature belongs to another certificate - skipped safely";
+    if (output && wcsstr(output, L"Signing skipped: the existing signature state could not be determined safely"))
+        return L"Existing signature could not be identified - skipped safely";
+    if (output && wcsstr(output, L"Signing skipped: the file changed during pre-sign inspection"))
+        return L"File changed during inspection - skipped safely";
+    if (output && wcsstr(output, L"Signing skipped: the file is unavailable"))
+        return L"File unavailable - skipped";
+    if (output && wcsstr(output, L"Post-sign check failed"))
+        return L"Post-sign certificate identity check failed";
+    if (output && wcsstr(output, L"script is already signed by a different certificate"))
+        return L"Existing script signature belongs to another certificate - skipped safely";
+    if (output && wcsstr(output, L"existing script signature is invalid or indeterminate"))
+        return L"Existing script signature is invalid or indeterminate - skipped safely";
+    if (output && wcsstr(output, L"PowerShell"))
+        return L"PowerShell Authenticode error";
+    if (output && (wcsstr(output, L"SignTool.exe was not found") ||
+        wcsstr(output, L"Invalid SignTool path"))) return L"SignTool.exe not found";
+    if (output && wcsstr(output, L"Windows error: 5")) return L"Access denied - cannot start SignTool";
+    if (output && wcsstr(output, L"CreateProcess failed")) return L"Unable to start SignTool";
+    if (output && wcsstr(output, L"not a valid Win32 application")) return L"Invalid SignTool executable";
+    if (!launched && exitCode == ERROR_TIMEOUT) return L"SignTool timed out";
+    if (!launched && exitCode == ERROR_READ_FAULT) return L"SignTool output capture error";
+    if (!launched) return L"Process launch error";
+    if (exitCode == 0) return L"";
+    if (output && (wcsstr(output, L"No signature found") ||
+        wcsstr(output, L"No signature") ||
+        wcsstr(output, L"no signature")))
+        return L"No digital signature";
+    if (output && (wcsstr(output, L"timestamp") ||
+        wcsstr(output, L"Timestamp")))
+        return L"Timestamp error";
+    if (output && (wcsstr(output, L"private key") ||
+        wcsstr(output, L"smart card") ||
+        wcsstr(output, L"Smart card") ||
+        wcsstr(output, L"PIN")))
+        return L"Smart-card / private-key error";
+    if (output && (wcsstr(output, L"certificate") ||
+        wcsstr(output, L"Certificate") ||
+        wcsstr(output, L"cert")))
+        return L"Certificate error";
+    if (output && (wcsstr(output, L"SignTool Error") ||
+        wcsstr(output, L"Error")))
+        return L"SignTool error";
+    return L"Unknown verification/signing error";
+}
+
+static void append_report_block(wchar_t* report, size_t capacity,
+    size_t* used, const wchar_t* heading, const wchar_t* value)
+{
+    /* Append directly to avoid a large temporary stack buffer. */
+    append_result(report, capacity, used, heading ? heading : L"");
+    append_result(report, capacity, used, L"\r\n");
+    append_result(report, capacity, used,
+        (value && value[0]) ? value : L"(No additional diagnostic text.)");
+    append_result(report, capacity, used, L"\r\n\r\n");
+}
+
+static const wchar_t* result_file_name(const wchar_t* path)
+{
+    const wchar_t* slash = path ? wcsrchr(path, L'\\') : NULL;
+    const wchar_t* backslash = path ? wcsrchr(path, L'/') : NULL;
+    const wchar_t* last = slash;
+    if (backslash && (!last || backslash > last)) last = backslash;
+    return last ? last + 1 : (path ? path : L"");
+}
+
+static BOOL is_valid_sha1_thumbprint(const wchar_t* value)
+{
+    wchar_t normalized[41];
+    return normalize_sha1(value, normalized);
+}
+
+/* Enable actions only when their required configuration is available. */
+static void update_action_buttons(void)
+{
+    static wchar_t toolPath[PATH_CAP];
+    toolPath[0] = L'\0';
+    wchar_t thumbprint[128] = L"";
+    wchar_t timestampUrl[512] = L"";
+    BOOL toolReady;
+    BOOL shaValid;
+    BOOL timestampValid;
+    BOOL needsSignTool = FALSE;
+
+    if (!g_tool || !g_cert || !g_ts || !g_hwnd)
+        return;
+
+    GetWindowTextW(g_tool, toolPath, (int)ARRAY_COUNT(toolPath));
+    GetWindowTextW(g_cert, thumbprint, (int)ARRAY_COUNT(thumbprint));
+    GetWindowTextW(g_ts, timestampUrl, (int)ARRAY_COUNT(timestampUrl));
+    toolReady = path_is_signtool(toolPath);
+    shaValid = is_valid_sha1_thumbprint(thumbprint);
+    timestampValid = is_valid_http_url(timestampUrl);
+    for (int i = 0; i < g_count; ++i)
+        if (!is_powershell_script(g_files[i])) { needsSignTool = TRUE; break; }
+
+    /* PowerShell scripts use Windows Authenticode cmdlets; other formats use SignTool. */
+    EnableWindow(GetDlgItem(g_hwnd, ID_SIGN), (!needsSignTool || toolReady) && shaValid && timestampValid);
+    EnableWindow(GetDlgItem(g_hwnd, ID_VERIFY), (!needsSignTool || toolReady));
+}
+
+/* Keep the main status line synchronized with the configuration fields.
+   A syntactically valid SHA-1 is not proof that the certificate is installed;
+   the Check button performs that separate certificate-store lookup. */
+static void update_configuration_status(void)
+{
+    static wchar_t toolPath[PATH_CAP];
+    toolPath[0] = L'\0';
+    wchar_t thumbprint[128] = L"";
+    wchar_t timestampUrl[512] = L"";
+    BOOL toolReady;
+    BOOL shaPresent;
+    BOOL shaValid;
+    BOOL timestampValid;
+    BOOL needsSignTool = FALSE;
+
+    if (!g_status || !g_tool || !g_cert || !g_ts)
+        return;
+
+    GetWindowTextW(g_tool, toolPath, (int)ARRAY_COUNT(toolPath));
+    GetWindowTextW(g_cert, thumbprint, (int)ARRAY_COUNT(thumbprint));
+    GetWindowTextW(g_ts, timestampUrl, (int)ARRAY_COUNT(timestampUrl));
+    toolReady = path_is_signtool(toolPath);
+    shaPresent = (thumbprint[0] != L'\0');
+    shaValid = shaPresent && is_valid_sha1_thumbprint(thumbprint);
+    timestampValid = is_valid_http_url(timestampUrl);
+    for (int i = 0; i < g_count; ++i)
+        if (!is_powershell_script(g_files[i])) { needsSignTool = TRUE; break; }
+
+    update_action_buttons();
+
+    if (!shaPresent && (!toolReady || needsSignTool))
+        status(L"Configuration incomplete: certificate SHA-1 is missing; SignTool may also be required for binary files.");
+    else if (needsSignTool && !toolReady)
+        status(L"SignTool not found. PowerShell-only batches can still use Windows Authenticode; select SignTool for binary files.");
+    else if (!shaPresent)
+        status(L"Certificate SHA-1 is missing. Enter the 40-character thumbprint before signing.");
+    else if (!shaValid)
+        status(L"Certificate SHA-1 is invalid. Enter 40 hexadecimal characters.");
+    else if (!timestampValid)
+        status(L"Timestamp URL is missing or invalid. Enter a valid http:// or https:// timestamp service URL.");
+    else
+        status(L"Configuration format is valid. Certificate SHA-1 and timestamp URL are set. Refresh certificate status to check Windows-store availability.");
+}
+
+static BOOL is_valid_http_url(const wchar_t* value)
+{
+    if (!value || !value[0]) return FALSE;
+    const wchar_t* authority = NULL;
+    if (_wcsnicmp(value, L"http://", 7) == 0) authority = value + 7;
+    else if (_wcsnicmp(value, L"https://", 8) == 0) authority = value + 8;
+    else return FALSE;
+
+    if (!authority[0] || authority[0] == L'/' || authority[0] == L'?' || authority[0] == L'#')
+        return FALSE;
+    const wchar_t* hostEnd = authority;
+    while (*hostEnd && *hostEnd != L'/' && *hostEnd != L'?' && *hostEnd != L'#') {
+        if (*hostEnd <= 0x20 || *hostEnd == L'"' || *hostEnd == L'<' || *hostEnd == L'>' || *hostEnd == L'\\')
+            return FALSE;
+        ++hostEnd;
+    }
+    if (hostEnd == authority || authority[0] == L':') return FALSE;
+    for (const wchar_t* pUrl = value; *pUrl; ++pUrl)
+        if (*pUrl < 0x20 || *pUrl == L'"' || *pUrl == L'<' || *pUrl == L'>') return FALSE;
+    return TRUE;
+}
+
+/*
+ * Inspect the embedded Authenticode PKCS#7 signature without relying on
+ * localized SignTool output. Ambiguous/corrupt signatures are never treated
+ * as unsigned: the caller must skip them rather than overwrite them.
+ */
+static FILE_SIGNATURE_STATE inspect_file_signature(const wchar_t* path,
+    const wchar_t* expectedSha1)
+{
+    HCERTSTORE store = NULL;
+    HCRYPTMSG message = NULL;
+    DWORD encoding = 0, contentType = 0, formatType = 0;
+    FILE_SIGNATURE_STATE state = FILE_SIG_INDETERMINATE;
+    BYTE expected[20];
+    if (!path || !parse_sha1(expectedSha1, expected))
+        return FILE_SIG_INDETERMINATE;
+
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, 0, &encoding, &contentType,
+        &formatType, &store, &message, NULL)) {
+        /* CryptQueryObject alone cannot safely distinguish every malformed
+           signature from an unsigned file. Ask the Authenticode trust provider;
+           only its explicit no-signature result is treated as unsigned. */
+        WINTRUST_FILE_INFO fileInfo;
+        WINTRUST_DATA trustData;
+        ZeroMemory(&fileInfo, sizeof(fileInfo));
+        ZeroMemory(&trustData, sizeof(trustData));
+        fileInfo.cbStruct = sizeof(fileInfo);
+        fileInfo.pcwszFilePath = path;
+        trustData.cbStruct = sizeof(trustData);
+        trustData.dwUIChoice = WTD_UI_NONE;
+        trustData.fdwRevocationChecks = WTD_REVOKE_NONE;
+        trustData.dwUnionChoice = WTD_CHOICE_FILE;
+        trustData.pFile = &fileInfo;
+        trustData.dwStateAction = WTD_STATEACTION_VERIFY;
+        /* The action identifier is a GUID initializer, not an addressable
+           expression. Keep a local GUID object for the WinVerifyTrust calls. */
+        GUID trustAction = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        LONG trustStatus = WinVerifyTrust(NULL, &trustAction, &trustData);
+        trustData.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(NULL, &trustAction, &trustData);
+        if (trustStatus == TRUST_E_NOSIGNATURE)
+            return FILE_SIG_UNSIGNED;
+        return FILE_SIG_INDETERMINATE;
+    }
+
+    DWORD signerCount = 0, cb = sizeof(signerCount);
+    if (!CryptMsgGetParam(message, CMSG_SIGNER_COUNT_PARAM, 0,
+        &signerCount, &cb) || signerCount == 0) goto cleanup;
+
+    state = FILE_SIG_MATCHING_CERT;
+    for (DWORD i = 0; i < signerCount; ++i) {
+        DWORD cbInfo = 0;
+        /* A NULL-buffer size query normally succeeds and returns the
+           required byte count. Accept ERROR_MORE_DATA as well for providers
+           that report the required size that way. */
+        BOOL sizeQueryOk = CryptMsgGetParam(message,
+            CMSG_SIGNER_INFO_PARAM, i, NULL, &cbInfo);
+        DWORD sizeQueryError = sizeQueryOk ? ERROR_SUCCESS : GetLastError();
+        if ((!sizeQueryOk && sizeQueryError != ERROR_MORE_DATA) || cbInfo == 0) {
+            state = FILE_SIG_INDETERMINATE; goto cleanup;
+        }
+        PCMSG_SIGNER_INFO info = (PCMSG_SIGNER_INFO)HeapAlloc(GetProcessHeap(), 0, cbInfo);
+        if (!info) { state = FILE_SIG_INDETERMINATE; goto cleanup; }
+        if (!CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, i, info, &cbInfo)) {
+            HeapFree(GetProcessHeap(), 0, info);
+            state = FILE_SIG_INDETERMINATE; goto cleanup;
+        }
+        CERT_INFO findInfo;
+        ZeroMemory(&findInfo, sizeof(findInfo));
+        findInfo.Issuer = info->Issuer;
+        findInfo.SerialNumber = info->SerialNumber;
+        PCCERT_CONTEXT cert = CertFindCertificateInStore(store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
+            CERT_FIND_SUBJECT_CERT, &findInfo, NULL);
+        HeapFree(GetProcessHeap(), 0, info);
+        if (!cert) { state = FILE_SIG_INDETERMINATE; goto cleanup; }
+
+        BYTE actual[20]; DWORD actualSize = sizeof(actual);
+        BOOL gotHash = CertGetCertificateContextProperty(cert,
+            CERT_SHA1_HASH_PROP_ID, actual, &actualSize);
+        CertFreeCertificateContext(cert);
+        if (!gotHash || actualSize != sizeof(actual)) {
+            state = FILE_SIG_INDETERMINATE; goto cleanup;
+        }
+        if (memcmp(actual, expected, sizeof(expected)) != 0) {
+            state = FILE_SIG_OTHER_CERT; goto cleanup;
+        }
+    }
+
+cleanup:
+    if (message) CryptMsgClose(message);
+    if (store) CertCloseStore(store, 0);
+    return state;
+}
+
+
+/* Extract the embedded Authenticode signer identity for the result report. */
+static BOOL get_signer_details(const wchar_t* path,
+    wchar_t* subject, size_t subjectCch,
+    wchar_t* issuer, size_t issuerCch,
+    wchar_t* thumbprint, size_t thumbprintCch)
+{
+    HCERTSTORE store = NULL;
+    HCRYPTMSG message = NULL;
+    DWORD encoding = 0, contentType = 0, formatType = 0;
+    BOOL ok = FALSE;
+
+    if (!path || !subject || !issuer || !thumbprint ||
+        subjectCch == 0 || issuerCch == 0 || thumbprintCch < 41)
+        return FALSE;
+
+    subject[0] = issuer[0] = thumbprint[0] = L'\0';
+
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, 0, &encoding, &contentType,
+        &formatType, &store, &message, NULL))
+        goto cleanup;
+
+    DWORD signerCount = 0, cb = sizeof(signerCount);
+    if (!CryptMsgGetParam(message, CMSG_SIGNER_COUNT_PARAM, 0,
+        &signerCount, &cb) || signerCount == 0)
+        goto cleanup;
+
+    DWORD cbInfo = 0;
+    BOOL sizeOk = CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM,
+        0, NULL, &cbInfo);
+    if ((!sizeOk && GetLastError() != ERROR_MORE_DATA) || cbInfo == 0)
+        goto cleanup;
+
+    PCMSG_SIGNER_INFO info = (PCMSG_SIGNER_INFO)HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, cbInfo);
+    if (!info) goto cleanup;
+
+    if (!CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, info, &cbInfo)) {
+        HeapFree(GetProcessHeap(), 0, info);
+        goto cleanup;
+    }
+
+    CERT_INFO findInfo;
+    ZeroMemory(&findInfo, sizeof(findInfo));
+    findInfo.Issuer = info->Issuer;
+    findInfo.SerialNumber = info->SerialNumber;
+    PCCERT_CONTEXT cert = CertFindCertificateInStore(store,
+        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
+        CERT_FIND_SUBJECT_CERT, &findInfo, NULL);
+    HeapFree(GetProcessHeap(), 0, info);
+    if (!cert) goto cleanup;
+
+    CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL,
+        subject, (DWORD)subjectCch);
+    CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        CERT_NAME_ISSUER_FLAG, NULL, issuer, (DWORD)issuerCch);
+
+    BYTE hash[20];
+    DWORD hashSize = sizeof(hash);
+    if (CertGetCertificateContextProperty(cert, CERT_SHA1_HASH_PROP_ID,
+        hash, &hashSize) && hashSize == sizeof(hash)) {
+        static const wchar_t hex[] = L"0123456789ABCDEF";
+        for (DWORD i = 0; i < hashSize; ++i) {
+            thumbprint[i * 2] = hex[hash[i] >> 4];
+            thumbprint[i * 2 + 1] = hex[hash[i] & 0x0F];
+        }
+        thumbprint[40] = L'\0';
+        ok = TRUE;
+    }
+    CertFreeCertificateContext(cert);
+
+cleanup:
+    if (message) CryptMsgClose(message);
+    if (store) CertCloseStore(store, 0);
+    return ok;
+}
+
+static BOOL file_snapshot(const wchar_t* path, ULONGLONG* size, FILETIME* writeTime)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &data) ||
+        (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return FALSE;
+    *size = ((ULONGLONG)data.nFileSizeHigh << 32) | data.nFileSizeLow;
+    *writeTime = data.ftLastWriteTime;
+    return TRUE;
+}
+
+static void process(BOOL verify_only)
+{
+    static wchar_t toolPath[PATH_CAP];
+    toolPath[0] = L'\0';
+    GetWindowTextW(g_tool, toolPath, (int)ARRAY_COUNT(toolPath));
+    if (!g_count)
+    {
+        MessageBoxW(g_hwnd, L"Add at least one file first.",
+            L"Certum Code Signing Manager", MB_ICONINFORMATION);
+        return;
+    }
+
+    BOOL needsSignTool = FALSE;
+    for (int i = 0; i < g_count; ++i)
+        if (!is_powershell_script(g_files[i])) { needsSignTool = TRUE; break; }
+    if (needsSignTool && !path_is_signtool(toolPath)) {
+        MessageBoxW(g_hwnd,
+            L"The selected list contains files that require Microsoft SignTool. Select a valid signtool.exe using Browse.",
+            L"SignTool unavailable", MB_OK | MB_ICONWARNING);
+        SetFocus(g_tool);
+        update_configuration_status();
+        return;
+    }
+
+    wchar_t cert[256], ts[512];
+    GetWindowTextW(g_cert, cert, ARRAY_COUNT(cert));
+    GetWindowTextW(g_ts, ts, ARRAY_COUNT(ts));
+    if (is_valid_sha1_thumbprint(cert)) {
+        wchar_t normalized[41];
+        if (normalize_sha1(cert, normalized)) wcscpy_s(cert, ARRAY_COUNT(cert), normalized);
+    }
+    else if (verify_only) cert[0] = L'\0';
+
+    if (!verify_only && !is_valid_sha1_thumbprint(cert)) {
+        MessageBoxW(g_hwnd, L"Enter a valid certificate SHA-1 thumbprint (40 hexadecimal characters).",
+            L"Invalid certificate identifier", MB_OK | MB_ICONWARNING);
+        SetFocus(g_cert);
+        return;
+    }
+    if (!verify_only && !is_valid_http_url(ts)) {
+        MessageBoxW(g_hwnd, L"Enter a valid timestamp URL beginning with http:// or https://.",
+            L"Invalid timestamp URL", MB_OK | MB_ICONWARNING);
+        SetFocus(g_ts);
+        return;
+    }
+    if (!verify_only && !confirm_expected_certificate_provider(cert)) {
+        status(L"Signing cancelled: the selected certificate provider was not confirmed.");
+        return;
+    }
+
+    const size_t reportCap = 1024 * 1024;
+    wchar_t* report = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        reportCap * sizeof(wchar_t));
+    if (!report)
+    {
+        MessageBoxW(g_hwnd, L"Not enough memory to prepare the results report.",
+            L"Certum Code Signing Manager", MB_ICONERROR);
+        return;
+    }
+
+    size_t used = 0;
+    int successCount = 0, failedCount = 0, logFailedCount = 0;
+    int signSuccess = 0, signFailed = 0, verifySuccess = 0, verifyFailed = 0;
+    static wchar_t line[PATH_CAP + 256];
+    /* Large SignTool output buffers are static to avoid excessive stack usage. */
+    static wchar_t signOutput[8192];
+    static wchar_t verifyOutput[8192];
+
+    append_result(report, reportCap, &used,
+        verify_only ? L"VERIFICATION RESULTS\r\n\r\n" : L"SIGNING AND VERIFICATION RESULTS\r\n\r\n");
+
+    EnableWindow(GetDlgItem(g_hwnd, ID_SIGN), FALSE);
+    EnableWindow(GetDlgItem(g_hwnd, ID_VERIFY), FALSE);
+
+    for (int i = 0; i < g_count; ++i)
+    {
+        /* Clear both buffers before processing each file. */
+        signOutput[0] = L'\0';
+        verifyOutput[0] = L'\0';
+        static wchar_t args[PATH_CAP * 2];
+        DWORD signExit = 1, verifyExit = 1;
+        BOOL signLaunched = FALSE, verifyLaunched = FALSE;
+        BOOL signOK = verify_only ? TRUE : FALSE;
+        BOOL verifyPerformed = FALSE;
+        BOOL verifyOK = FALSE;
+        wchar_t signerSubject[512] = L"";
+        wchar_t signerIssuer[512] = L"";
+        wchar_t signerThumbprint[41] = L"";
+        BOOL signerDetailsAvailable = FALSE;
+        BOOL certificateCompared = FALSE;
+        BOOL certificateMatches = FALSE;
+        const wchar_t* errorCategory = L"";
+        const wchar_t* errorDetails = L"";
+
+        g_fileResult[i] = 0;
+        if (verify_only)
+        {
+            verifyPerformed = TRUE;
+            swprintf_s(args, ARRAY_COUNT(args), L"verify /pa /v \"%ls\"", g_files[i]);
+            status(L"Verifying selected files...");
+            if (is_powershell_script(g_files[i]))
+                verifyLaunched = run_powershell_authenticode(g_files[i], L"", ts, FALSE,
+                    verifyOutput, ARRAY_COUNT(verifyOutput), &verifyExit);
+            else
+                verifyLaunched = run_signtool(args, verifyOutput,
+                    ARRAY_COUNT(verifyOutput), &verifyExit);
+            verifyOK = verifyLaunched && verifyExit == 0;
+        }
+        else
+        {
+            if (is_powershell_script(g_files[i])) {
+                status(L"Signing PowerShell scripts with Windows Authenticode. Complete the certificate-provider prompt if shown...");
+                signLaunched = run_powershell_authenticode(g_files[i], cert, ts, TRUE,
+                    signOutput, ARRAY_COUNT(signOutput), &signExit);
+                signOK = signLaunched && signExit == 0;
+                if (signOK) {
+                    verifyPerformed = TRUE;
+                    verifyLaunched = run_powershell_authenticode(g_files[i], cert, ts, FALSE,
+                        verifyOutput, ARRAY_COUNT(verifyOutput), &verifyExit);
+                    verifyOK = verifyLaunched && verifyExit == 0;
+                }
+            }
+            else {
+                ULONGLONG sizeBefore = 0, sizeNow = 0;
+                FILETIME timeBefore = { 0 }, timeNow = { 0 };
+                BOOL haveSnapshot = file_snapshot(g_files[i], &sizeBefore, &timeBefore);
+                FILE_SIGNATURE_STATE sigState = haveSnapshot ?
+                    inspect_file_signature(g_files[i], cert) : FILE_SIG_INDETERMINATE;
+                /* Check file availability first: without a snapshot, signature
+                   inspection was not attempted and must not be reported as indeterminate. */
+                if (!haveSnapshot) {
+                    wcscpy_s(signOutput, ARRAY_COUNT(signOutput),
+                        L"Signing skipped: the file is unavailable or could not be inspected.");
+                    signExit = ERROR_FILE_NOT_FOUND;
+                }
+                else if (sigState == FILE_SIG_OTHER_CERT) {
+                    wcscpy_s(signOutput, ARRAY_COUNT(signOutput),
+                        L"Signing skipped: the file already has a signature from a different certificate.");
+                    signExit = ERROR_ALREADY_EXISTS;
+                }
+                else if (sigState == FILE_SIG_INDETERMINATE) {
+                    wcscpy_s(signOutput, ARRAY_COUNT(signOutput),
+                        L"Signing skipped: the existing signature state could not be determined safely. The file was not modified.");
+                    signExit = ERROR_INVALID_DATA;
+                }
+                else {
+                    /* Recheck immediately before invoking SignTool to catch common
+                       file replacement/modification races during batch processing. */
+                    if (!file_snapshot(g_files[i], &sizeNow, &timeNow) ||
+                        sizeNow != sizeBefore || CompareFileTime(&timeNow, &timeBefore) != 0) {
+                        wcscpy_s(signOutput, ARRAY_COUNT(signOutput),
+                            L"Signing skipped: the file changed during pre-sign inspection.");
+                        signExit = ERROR_FILE_INVALID;
+                    }
+                    else {
+                        swprintf_s(args, ARRAY_COUNT(args),
+                            L"sign /fd SHA256 /sha1 %ls /tr \"%ls\" /td SHA256 \"%ls\"",
+                            cert, ts, g_files[i]);
+                        status(L"Signing selected files. Complete the smart-card prompt if shown...");
+                        signLaunched = run_signtool(args, signOutput,
+                            ARRAY_COUNT(signOutput), &signExit);
+                        signOK = signLaunched && signExit == 0;
+                    }
+                }
+
+                if (signOK)
+                {
+                    FILE_SIGNATURE_STATE postState = inspect_file_signature(g_files[i], cert);
+                    if (postState != FILE_SIG_MATCHING_CERT) {
+                        signOK = FALSE;
+                        wcscpy_s(signOutput, ARRAY_COUNT(signOutput),
+                            L"Post-sign check failed: the embedded signature could not be confirmed as belonging to the configured certificate.");
+                        signExit = ERROR_INVALID_DATA;
+                    }
+                    else {
+                        verifyPerformed = TRUE;
+                        swprintf_s(args, ARRAY_COUNT(args), L"verify /pa /v \"%ls\"", g_files[i]);
+                        status(L"Verifying signed file...");
+                        verifyLaunched = run_signtool(args, verifyOutput,
+                            ARRAY_COUNT(verifyOutput), &verifyExit);
+                        verifyOK = verifyLaunched && verifyExit == 0;
+                    }
+                }
+            }
+        }
+
+        if (verifyPerformed && verifyOK && !is_powershell_script(g_files[i])) {
+            signerDetailsAvailable = get_signer_details(g_files[i],
+                signerSubject, ARRAY_COUNT(signerSubject),
+                signerIssuer, ARRAY_COUNT(signerIssuer),
+                signerThumbprint, ARRAY_COUNT(signerThumbprint));
+            if (signerDetailsAvailable) {
+                wchar_t configuredThumbprint[41];
+                if (normalize_sha1(cert, configuredThumbprint)) {
+                    certificateCompared = TRUE;
+                    certificateMatches = (_wcsicmp(
+                        signerThumbprint, configuredThumbprint) == 0);
+                }
+            }
+        }
+
+        BOOL fileOK = verify_only ? verifyOK : (signOK && verifyOK);
+        g_fileResult[i] = fileOK ? 1 : -1;
+        if (fileOK) ++successCount; else ++failedCount;
+
+        if (!verify_only)
+        {
+            if (signOK) ++signSuccess; else ++signFailed;
+        }
+        if (verifyPerformed)
+        {
+            if (verifyOK) ++verifySuccess;
+            else ++verifyFailed;
+        }
+
+        if (!fileOK)
+        {
+            if (!verify_only && !signOK)
+            {
+                errorCategory = classify_signtool_error(signOutput, signExit, signLaunched);
+                errorDetails = signOutput;
+            }
+            else
+            {
+                errorCategory = classify_signtool_error(verifyOutput, verifyExit, verifyLaunched);
+                errorDetails = verifyOutput;
+            }
+        }
+
+        /* Keep the stored full path unchanged; only the visible list label changes. */
+        static wchar_t display[PATH_CAP + 32];
+        swprintf_s(display, ARRAY_COUNT(display), L"%ls %ls",
+            fileOK ? L"[SUCCESS]" : L"[FAILED]", g_files[i]);
+        SendMessageW(g_list, LB_DELETESTRING, i, 0);
+        SendMessageW(g_list, LB_INSERTSTRING, i, (LPARAM)display);
+
+        swprintf_s(line, ARRAY_COUNT(line), L"%ls %ls\r\n",
+            fileOK ? L"[SUCCESS]" : L"[FAILED]", result_file_name(g_files[i]));
+        append_result(report, reportCap, &used, line);
+
+        if (!verify_only)
+        {
+            swprintf_s(line, ARRAY_COUNT(line), L"Signing: %ls (exit code %lu)\r\n",
+                signOK ? L"SUCCESS" : L"FAILED", (unsigned long)signExit);
+            append_result(report, reportCap, &used, line);
+        }
+        if (verifyPerformed)
+            swprintf_s(line, ARRAY_COUNT(line), L"Verification: %ls (exit code %lu)\r\n",
+                verifyOK ? L"SUCCESS" : L"FAILED", (unsigned long)verifyExit);
+        else
+            wcscpy_s(line, ARRAY_COUNT(line),
+                L"Verification: NOT PERFORMED (signing did not succeed)\r\n");
+        append_result(report, reportCap, &used, line);
+
+        if (signerDetailsAvailable) {
+            append_result(report, reportCap, &used, L"Signer information:\r\n");
+            swprintf_s(line, ARRAY_COUNT(line), L"  Publisher: %ls\r\n",
+                signerSubject[0] ? signerSubject : L"(name unavailable)");
+            append_result(report, reportCap, &used, line);
+            swprintf_s(line, ARRAY_COUNT(line), L"  Certificate issuer: %ls\r\n",
+                signerIssuer[0] ? signerIssuer : L"(issuer unavailable)");
+            append_result(report, reportCap, &used, line);
+            swprintf_s(line, ARRAY_COUNT(line), L"  Signer SHA-1: %ls\r\n",
+                signerThumbprint);
+            append_result(report, reportCap, &used, line);
+            if (certificateCompared) {
+                append_result(report, reportCap, &used,
+                    certificateMatches ?
+                    L"  Configured certificate match: YES\r\n" :
+                    L"  Configured certificate match: NO\r\n");
+            }
+            else {
+                append_result(report, reportCap, &used,
+                    L"  Configured certificate match: NOT CHECKED (no valid thumbprint entered)\r\n");
+            }
+        }
+        else if (verifyPerformed && verifyOK && !is_powershell_script(g_files[i])) {
+            append_result(report, reportCap, &used,
+                L"Signer information: Could not extract the embedded signer certificate details.\r\n");
+        }
+
+        if (!fileOK)
+        {
+            swprintf_s(line, ARRAY_COUNT(line), L"Reason: %ls\r\n",
+                errorCategory[0] ? errorCategory : L"Unspecified error");
+            append_result(report, reportCap, &used, line);
+            append_result(report, reportCap, &used,
+                L"Technical details are available in CertumTechnicalLog.txt.\r\n\r\n");
+        }
+        else
+        {
+            append_result(report, reportCap, &used,
+                L"Result: The digital signature passed Windows Authenticode verification.\r\n");
+            if (certificateCompared && certificateMatches)
+                append_result(report, reportCap, &used,
+                    L"Identity: The signer matches the configured certificate.\r\n\r\n");
+            else if (certificateCompared && !certificateMatches)
+                append_result(report, reportCap, &used,
+                    L"Identity: The signer does NOT match the configured certificate. The signature itself is valid.\r\n\r\n");
+            else
+                append_result(report, reportCap, &used,
+                    L"Identity: The signer was reported, but no configured-certificate comparison was made.\r\n\r\n");
+        }
+
+        const wchar_t* signState = verify_only ? L"Not performed" :
+            (signOK ? L"Success" : L"Failed");
+        const wchar_t* verifyState = !verifyPerformed ? L"Not performed" :
+            (verifyOK ? L"Success" : L"Failed");
+        if (!log_result(verify_only ? L"Verify only" : L"Sign + verify",
+            g_files[i], signState, verifyState, errorCategory, errorDetails))
+        {
+            ++logFailedCount;
+            append_result(report, reportCap, &used,
+                L"WARNING: The result could not be fully written to the log files. Check the log folder and disk permissions.\r\n\r\n");
+        }
+    }
+
+    wchar_t summary[512];
+    if (verify_only)
+    {
+        swprintf_s(summary, ARRAY_COUNT(summary),
+            L"\r\nTOTAL FILES: %d\r\nVerified successfully: %d\r\nFailed verification: %d\r\nLog write failures: %d\r\n",
+            g_count, successCount, failedCount, logFailedCount);
+    }
+    else
+    {
+        swprintf_s(summary, ARRAY_COUNT(summary),
+            L"\r\nTOTAL FILES: %d\r\nSigning successful: %d\r\nSigning failed: %d\r\n"
+            L"Verification successful: %d\r\nVerification failed: %d\r\n"
+            L"Overall successful: %d\r\nOverall failed: %d\r\nLog write failures: %d\r\n",
+            g_count, signSuccess, signFailed, verifySuccess, verifyFailed,
+            successCount, failedCount, logFailedCount);
+    }
+    /* Append the detailed batch totals before adding the report header. */
+    append_result(report, reportCap, &used, summary);
+
+    {
+        wchar_t topSummary[512];
+        swprintf_s(topSummary, ARRAY_COUNT(topSummary),
+            L"%ls\r\nFiles: %d    Successful: %d    Failed: %d    Log write failures: %d\r\n"
+            L"------------------------------------------------------------\r\n\r\n",
+            failedCount ? L"COMPLETED WITH ERRORS" :
+            (logFailedCount ? L"COMPLETED WITH WARNINGS" : L"COMPLETED SUCCESSFULLY"),
+            g_count, successCount, failedCount, logFailedCount);
+        size_t bodyLen = wcslen(report);
+        size_t headLen = wcslen(topSummary);
+        if (bodyLen + headLen + 1 < reportCap)
+        {
+            memmove(report + headLen, report, (bodyLen + 1) * sizeof(wchar_t));
+            memcpy(report, topSummary, headLen * sizeof(wchar_t));
+            used += headLen;
+        }
+    }
+
+    if (g_resultText) HeapFree(GetProcessHeap(), 0, g_resultText);
+    g_resultText = report;
+
+    wchar_t statusText[180];
+    if (logFailedCount > 0)
+        swprintf_s(statusText, ARRAY_COUNT(statusText),
+            L"Completed: %d successful, %d failed. WARNING: %d log write failure(s).",
+            successCount, failedCount, logFailedCount);
+    else if (failedCount > 0)
+        swprintf_s(statusText, ARRAY_COUNT(statusText),
+            L"Completed: %d successful, %d failed. See results.",
+            successCount, failedCount);
+    else
+        swprintf_s(statusText, ARRAY_COUNT(statusText),
+            L"Completed successfully: %d file(s).", successCount);
+    status(statusText);
+
+    update_action_buttons();
+    show_results();
+}
+
+static HWND ctl(HWND p, const wchar_t* c, const wchar_t* t, DWORD st, int x, int y, int w, int h, int id) {
+    return CreateWindowExW(0, c, t, WS_CHILD | WS_VISIBLE | st, x, y, w, h, p, (HMENU)(INT_PTR)id, g_hinst, NULL);
+}
+static void layout(HWND h) {
+    RECT rc;
+    GetClientRect(h, &rc);
+
+    const int w = rc.right - rc.left;
+    const int b = rc.bottom - rc.top;
+    const int margin = 20;
+    const int labelTop = 18;
+    const int buttonH = 30;
+    const int buttonY = b - 92;
+    const int statusY = b - 50;
+    const int statusH = 38;
+    const int buttonW = 90;
+    const int folderButtonW = 100;
+    const int buttonGap = 8;
+    const int actionW = 112;
+
+    /* Batch child-window moves to avoid intermediate paint artifacts. */
+    HDWP dwp = BeginDeferWindowPos(20);
+    if (!dwp) return;
+
+#define DEFER_MOVE(hwndCtl, x, y, cx, cy) \
+    dwp = DeferWindowPos(dwp, (hwndCtl), NULL, (x), (y), (cx), (cy), \
+        SWP_NOZORDER | SWP_NOACTIVATE)
+
+    DEFER_MOVE(g_tool, 150, labelTop, w - 265, 24);
+    DEFER_MOVE(GetDlgItem(h, ID_BROWSE), w - 105, 17, 85, 26);
+    DEFER_MOVE(g_cert, 150, 55, w - 280, 24);
+    DEFER_MOVE(GetDlgItem(h, ID_CERTCHECK), w - 115, 54, 95, 26);
+    DEFER_MOVE(g_ts, 150, 92, w - 170, 24);
+    DEFER_MOVE(g_certSourceLabel, 20, 126, 125, 22);
+    DEFER_MOVE(g_certSource, 150, 122, 180, 120);
+    /* Diagnostics are grouped under Technical details; refresh is inside that window. */
+    DEFER_MOVE(GetDlgItem(h, ID_CERT_DETAILS), 350, 122, 170, 26);
+    /* Concise status summary; detailed provider data is shown on demand. */
+    DEFER_MOVE(g_certSourceStatus, 150, 153, w - 170, 48);
+
+    DEFER_MOVE(g_list, margin, 210, w - 2 * margin,
+        buttonY - 220);
+
+    DEFER_MOVE(GetDlgItem(h, ID_ADD), margin, buttonY,
+        buttonW, buttonH);
+    DEFER_MOVE(GetDlgItem(h, ID_ADD_FOLDER), margin + buttonW + buttonGap,
+        buttonY, folderButtonW, buttonH);
+    DEFER_MOVE(GetDlgItem(h, ID_REMOVE), margin + buttonW + folderButtonW + 2 * buttonGap,
+        buttonY, buttonW, buttonH);
+    DEFER_MOVE(GetDlgItem(h, ID_CLEAR), margin + 2 * buttonW + folderButtonW + 3 * buttonGap,
+        buttonY, buttonW, buttonH);
+    DEFER_MOVE(GetDlgItem(h, ID_DEFAULTS), margin + 3 * buttonW + folderButtonW + 4 * buttonGap,
+        buttonY, buttonW, buttonH);
+
+    DEFER_MOVE(GetDlgItem(h, ID_SIGN),
+        w - margin - 2 * actionW - buttonGap, buttonY,
+        actionW, buttonH);
+    DEFER_MOVE(GetDlgItem(h, ID_VERIFY),
+        w - margin - actionW, buttonY, actionW, buttonH);
+
+    /* Status text is always below the buttons, never overlapping them. */
+    DEFER_MOVE(g_status, margin, statusY, w - 2 * margin, statusH);
+
+#undef DEFER_MOVE
+
+    if (dwp) EndDeferWindowPos(dwp);
+
+    /* Repaint the parent and children after all positions are committed. */
+    RedrawWindow(h, NULL, NULL,
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
+#define ID_TECH_TEXT 5101
+#define ID_TECH_REFRESH 5102
+#define ID_TECH_CLOSE 5103
+
+static HWND g_techText = NULL;
+static BOOL g_techWindowRunning = FALSE;
+
+static LRESULT CALLBACK technical_details_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_CREATE:
+        g_techText = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g_certSourceDetails,
+            WS_CHILD | WS_VISIBLE | ES_LEFT | ES_MULTILINE | ES_READONLY |
+            ES_AUTOVSCROLL | WS_VSCROLL,
+            16, 16, 590, 270, h, (HMENU)(INT_PTR)ID_TECH_TEXT, g_hinst, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            430, 302, 82, 28, h, (HMENU)(INT_PTR)ID_TECH_REFRESH, g_hinst, NULL);
+        CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+            524, 302, 82, 28, h, (HMENU)(INT_PTR)ID_TECH_CLOSE, g_hinst, NULL);
+        return 0;
+    case WM_SIZE: {
+        int w = LOWORD(lp), height = HIWORD(lp);
+        if (g_techText)
+            MoveWindow(g_techText, 16, 16, w - 32, height - 64, TRUE);
+        HWND refresh = GetDlgItem(h, ID_TECH_REFRESH);
+        HWND closeButton = GetDlgItem(h, ID_TECH_CLOSE);
+        if (refresh) MoveWindow(refresh, w - 192, height - 44, 82, 28, TRUE);
+        if (closeButton) MoveWindow(closeButton, w - 98, height - 44, 82, 28, TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_TECH_REFRESH:
+            refresh_certificate_source_status();
+            if (g_techText) SetWindowTextW(g_techText, g_certSourceDetails);
+            return 0;
+        case ID_TECH_CLOSE:
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        g_techText = NULL;
+        g_techWindowRunning = FALSE;
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void show_technical_details(HWND owner)
+{
+    static const wchar_t className[] = L"CertumTechnicalDetailsWindow";
+    WNDCLASSEXW wc;
+    HWND window;
+    MSG msg;
+    BOOL wasEnabled;
+
+    /* Always collect fresh data before opening the window. */
+    refresh_certificate_source_status();
+
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = technical_details_proc;
+    wc.hInstance = g_hinst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = className;
+    RegisterClassExW(&wc); /* ERROR_CLASS_ALREADY_EXISTS is harmless. */
+
+    wasEnabled = IsWindowEnabled(owner);
+    EnableWindow(owner, FALSE);
+    g_techWindowRunning = TRUE;
+    window = CreateWindowExW(WS_EX_DLGMODALFRAME, className,
+        L"Certificate technical details",
+        WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_SIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 640, 390,
+        owner, NULL, g_hinst, NULL);
+    if (!window) {
+        g_techWindowRunning = FALSE;
+        if (wasEnabled) EnableWindow(owner, TRUE);
+        MessageBoxW(owner, L"Could not open the technical details window.",
+            L"Certum Code Signing Manager", MB_OK | MB_ICONERROR);
+        return;
+    }
+    /* Center the owned diagnostics window over its main application window. */
+    {
+        RECT ownerRect, dialogRect;
+        int x, y;
+        GetWindowRect(owner, &ownerRect);
+        GetWindowRect(window, &dialogRect);
+        x = ownerRect.left + ((ownerRect.right - ownerRect.left) -
+            (dialogRect.right - dialogRect.left)) / 2;
+        y = ownerRect.top + ((ownerRect.bottom - ownerRect.top) -
+            (dialogRect.bottom - dialogRect.top)) / 2;
+
+        /* Keep the complete dialog within the work area of the nearest monitor. */
+        {
+            HMONITOR monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi;
+            ZeroMemory(&mi, sizeof(mi));
+            mi.cbSize = sizeof(mi);
+            if (monitor && GetMonitorInfoW(monitor, &mi)) {
+                int dialogWidth = dialogRect.right - dialogRect.left;
+                int dialogHeight = dialogRect.bottom - dialogRect.top;
+                int maxX = mi.rcWork.right - dialogWidth;
+                int maxY = mi.rcWork.bottom - dialogHeight;
+                if (x < mi.rcWork.left) x = mi.rcWork.left;
+                if (y < mi.rcWork.top) y = mi.rcWork.top;
+                if (x > maxX) x = maxX;
+                if (y > maxY) y = maxY;
+            }
+        }
+        SetWindowPos(window, HWND_TOP, x, y, 0, 0,
+            SWP_NOSIZE | SWP_SHOWWINDOW);
+    }
+    UpdateWindow(window);
+    SetForegroundWindow(window);
+
+    while (g_techWindowRunning && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(window, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (wasEnabled) EnableWindow(owner, TRUE);
+    SetActiveWindow(owner);
+}
+
+static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    switch (m) {
+    case WM_DROPFILES:
+    {
+        HDROP drop = (HDROP)wp;
+        UINT dropped = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+        FILE_ADD_COUNTS counts = { 0 };
+        for (UINT i = 0; i < dropped; ++i) {
+            UINT pathLength = DragQueryFileW(drop, i, NULL, 0);
+            if (pathLength == 0 || pathLength >= PATH_CAP) {
+                ++counts.invalid;
+                continue;
+            }
+
+            size_t pathBytes = ((size_t)pathLength + 1) * sizeof(wchar_t);
+            wchar_t* path = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, pathBytes);
+            if (!path) {
+                ++counts.invalid;
+                continue;
+            }
+
+            if (DragQueryFileW(drop, i, path, pathLength + 1) == pathLength) {
+                DWORD attrs = GetFileAttributesW(path);
+                if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                    add_folder_files(path, &counts);
+                    wcscpy_s(g_lastFolder, ARRAY_COUNT(g_lastFolder), path);
+                }
+                else {
+                    add_one_file(path, &counts);
+                }
+            }
+            else ++counts.invalid;
+
+            HeapFree(GetProcessHeap(), 0, path);
+        }
+        DragFinish(drop);
+        save_settings();
+        wchar_t message[448];
+        if (dropped == 1 && counts.emptyFolders == 1 &&
+            counts.added == 0 && counts.duplicates == 0 &&
+            counts.noSupportedFiles == 0 && counts.invalid == 0 &&
+            counts.limit == 0) {
+            swprintf_s(message, ARRAY_COUNT(message),
+                L"No files were added.\r\nThe dropped folder is empty.\r\n\r\nTotal: %d/%d",
+                g_count, MAX_FILES);
+            status(L"No files added: the dropped folder is empty.");
+            MessageBoxW(h, message, L"Empty folder", MB_OK | MB_ICONINFORMATION);
+        }
+        else {
+            swprintf_s(message, ARRAY_COUNT(message),
+                L"Dropped: %u | Added: %u | Duplicates: %u | Empty folders: %u | No supported files: %u | Invalid/unavailable: %u | Limit: %u | Total: %d/%d",
+                dropped, counts.added, counts.duplicates, counts.emptyFolders,
+                counts.noSupportedFiles, counts.invalid, counts.limit, g_count, MAX_FILES);
+            status(message);
+            if (counts.invalid || counts.limit || counts.emptyFolders || counts.noSupportedFiles)
+                MessageBoxW(h, message, L"Drag-and-drop results", MB_OK | MB_ICONWARNING);
+        }
+        return 0;
+    }
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = (MINMAXINFO*)lp;
+        RECT minRect = { 0, 0, 780, 585 };
+        DWORD style = (DWORD)GetWindowLongPtrW(h, GWL_STYLE);
+        DWORD exStyle = (DWORD)GetWindowLongPtrW(h, GWL_EXSTYLE);
+
+        /* Minimum client area: 780 x 560 pixels. Convert it to outer size. */
+        AdjustWindowRectEx(&minRect, style, FALSE, exStyle);
+        mmi->ptMinTrackSize.x = minRect.right - minRect.left;
+        mmi->ptMinTrackSize.y = minRect.bottom - minRect.top;
+        return 0;
+    }
+    case WM_CREATE:
+        ctl(h, L"STATIC", L"SignTool:", 0, 20, 20, 120, 22, -1);
+        g_tool = ctl(h, L"EDIT", DEFAULT_TOOL_PATH, WS_BORDER | ES_AUTOHSCROLL, 150, 18, 700, 24, ID_TOOL);
+        ctl(h, L"STATIC", L"Certificate SHA-1:", 0, 20, 57, 120, 22, -1);
+        g_cert = ctl(h, L"EDIT", CERT_SHA1, WS_BORDER | ES_AUTOHSCROLL, 150, 55, 700, 24, ID_CERT);
+        ctl(h, L"BUTTON", L"Check...", BS_PUSHBUTTON, 0, 54, 90, 26, ID_CERTCHECK);
+        ctl(h, L"STATIC", L"Timestamp URL:", 0, 20, 94, 120, 22, -1);
+        g_ts = ctl(h, L"EDIT", TS_URL, WS_BORDER | ES_AUTOHSCROLL, 150, 92, 700, 24, ID_TS);
+        ctl(h, L"BUTTON", L"Browse...", BS_PUSHBUTTON, 0, 17, 85, 26, ID_BROWSE);
+        g_certSourceLabel = ctl(h, L"STATIC", L"Expected provider:", 0, 20, 126, 125, 22, -1);
+        g_certSource = ctl(h, L"COMBOBOX", L"", WS_BORDER | CBS_DROPDOWNLIST | WS_VSCROLL, 150, 122, 180, 120, ID_CERT_SOURCE);
+        SendMessageW(g_certSource, CB_ADDSTRING, 0, (LPARAM)L"Auto Detect");
+        SendMessageW(g_certSource, CB_ADDSTRING, 0, (LPARAM)L"Physical Card");
+        SendMessageW(g_certSource, CB_ADDSTRING, 0, (LPARAM)L"SimplySign (Cloud)");
+        SendMessageW(g_certSource, CB_SETCURSEL, (WPARAM)g_certificateSource, 0);
+        ctl(h, L"BUTTON", L"Technical details...", BS_PUSHBUTTON, 0, 122, 170, 26, ID_CERT_DETAILS);
+        g_certSourceStatus = ctl(h, L"STATIC", L"Certificate status has not been refreshed.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 150, 153, 800, 48, ID_CERT_SOURCE_STATUS);
+        g_list = ctl(h, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 20, 210, 900, 380, ID_LIST);
+        ctl(h, L"BUTTON", L"Add files...", BS_PUSHBUTTON, 20, 0, 90, 30, ID_ADD);
+        ctl(h, L"BUTTON", L"Add folder...", BS_PUSHBUTTON, 118, 0, 100, 30, ID_ADD_FOLDER);
+        ctl(h, L"BUTTON", L"Remove", BS_PUSHBUTTON, 226, 0, 90, 30, ID_REMOVE);
+        ctl(h, L"BUTTON", L"Clear list", BS_PUSHBUTTON, 324, 0, 90, 30, ID_CLEAR);
+        ctl(h, L"BUTTON", L"Defaults", BS_PUSHBUTTON, 422, 0, 90, 30, ID_DEFAULTS);
+        ctl(h, L"BUTTON", L"Sign + Verify", BS_DEFPUSHBUTTON | WS_DISABLED, 0, 0, 105, 30, ID_SIGN);
+        ctl(h, L"BUTTON", L"Verify only", BS_PUSHBUTTON, 0, 0, 110, 30, ID_VERIFY);
+        g_status = ctl(h, L"STATIC", L"Ready. Select the expected provider, review technical details if needed, then sign and verify.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 20, 0, 900, 38, ID_STATUS);
+        {
+            HMENU menu = CreateMenu();
+            HMENU help = CreatePopupMenu();
+            HMENU tools = CreatePopupMenu();
+            if (menu && help && tools)
+            {
+                AppendMenuW(tools, MF_STRING, ID_CERTCHECK, L"Check certificate...");
+                AppendMenuW(tools, MF_SEPARATOR, 0, NULL);
+                AppendMenuW(tools, MF_STRING, ID_LOG_CHOOSE, L"Choose log folder...");
+                AppendMenuW(tools, MF_STRING, ID_LOG_OPEN, L"Open log folder");
+                AppendMenuW(menu, MF_POPUP, (UINT_PTR)tools, L"&Tools");
+                AppendMenuW(help, MF_STRING, ID_ABOUT, L"&About Certum Code Signing Manager...");
+                AppendMenuW(menu, MF_POPUP, (UINT_PTR)help, L"&Help");
+                SetMenu(h, menu);
+            }
+            else
+            {
+                if (tools) DestroyMenu(tools);
+                if (help) DestroyMenu(help);
+                if (menu) DestroyMenu(menu);
+            }
+        }
+        DragAcceptFiles(h, TRUE);
+        /* Allow Explorer's WM_DROPFILES when the application is elevated. */
+        ChangeWindowMessageFilterEx(h, WM_DROPFILES, MSGFLT_ALLOW, NULL);
+        load_settings();
+        return 0;
+    case WM_SIZE:
+        if (wp != SIZE_MINIMIZED) layout(h);
+        return 0;
+    case WM_COMMAND:
+        if (HIWORD(wp) == EN_CHANGE &&
+            (LOWORD(wp) == ID_TOOL || LOWORD(wp) == ID_CERT || LOWORD(wp) == ID_TS))
+        {
+            update_configuration_status();
+            return 0;
+        }
+        if (LOWORD(wp) == ID_CERT_SOURCE && HIWORD(wp) == CBN_SELCHANGE) {
+            int selectedSource = (int)SendMessageW(g_certSource, CB_GETCURSEL, 0, 0);
+            if (selectedSource >= 0 && selectedSource <= 2) {
+                g_certificateSource = selectedSource;
+                save_settings();
+                refresh_certificate_source_status();
+            }
+            return 0;
+        }
+        if (HIWORD(wp) == EN_KILLFOCUS &&
+            (LOWORD(wp) == ID_TOOL || LOWORD(wp) == ID_CERT || LOWORD(wp) == ID_TS))
+        {
+            save_settings();
+            return 0;
+        }
+        switch (LOWORD(wp)) {
+        case ID_BROWSE: {
+            static wchar_t p[PATH_CAP] = L"";
+            OPENFILENAMEW o = { 0 }; o.lStructSize = sizeof(o); o.hwndOwner = h;
+            o.lpstrFilter = L"SignTool (signtool.exe)\0signtool.exe\0";
+            o.lpstrFile = p; o.nMaxFile = PATH_CAP;
+            o.lpstrInitialDir = g_lastFolder[0] ? g_lastFolder : NULL;
+            o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+            if (GetOpenFileNameW(&o)) {
+                const wchar_t* base = wcsrchr(p, L'\\');
+                base = base ? base + 1 : p;
+                DWORD attrs = GetFileAttributesW(p);
+                if (_wcsicmp(base, L"signtool.exe") != 0 || attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                    MessageBoxW(h, L"Select an existing file named signtool.exe.", L"Invalid SignTool selection", MB_OK | MB_ICONWARNING);
+                }
+                else {
+                    SetWindowTextW(g_tool, p);
+                    g_manualToolPath = TRUE;
+                    if (!save_settings()) status(L"SignTool path changed, but could not be saved to settings.");
+                    else update_configuration_status();
+                }
+            }
+            return 0;
+        }
+        case ID_ADD:add_files(); return 0;
+        case ID_ADD_FOLDER:add_folder(); return 0;
+        case ID_REMOVE: {
+            int selected = (int)SendMessageW(g_list, LB_GETCURSEL, 0, 0);
+            if (selected == LB_ERR) { status(L"Select a file to remove."); return 0; }
+            SendMessageW(g_list, LB_DELETESTRING, selected, 0);
+            for (int i = selected; i < g_count - 1; ++i)
+                wcscpy_s(g_files[i], PATH_CAP, g_files[i + 1]);
+            --g_count;
+            g_files[g_count][0] = L'\0';
+            update_action_buttons();
+            status(L"Selected file removed from the list. The original file was not deleted.");
+            return 0;
+        }
+        case ID_CLEAR:
+            if (g_count == 0) { status(L"The file list is already empty."); return 0; }
+            if (MessageBoxW(h, L"Remove all files from the list?\r\n\r\nThe original files on disk will not be deleted.",
+                L"Clear file list", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return 0;
+            ZeroMemory(g_files, sizeof(g_files));
+            g_count = 0;
+            SendMessageW(g_list, LB_RESETCONTENT, 0, 0);
+            update_action_buttons();
+            status(L"File list cleared. No files were deleted from disk.");
+            return 0;
+        case ID_DEFAULTS:
+            if (MessageBoxW(h,
+                L"Restore all application settings, including the default log folder?\r\n\r\nExisting log files and archived logs will not be deleted.",
+                L"Restore default settings", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES)
+                restore_default_settings();
+            return 0;
+        case ID_CERTCHECK:check_certificate(); return 0;
+        case ID_CERT_DETAILS:
+            show_technical_details(h);
+            return 0;
+        case ID_LOG_CHOOSE:choose_log_folder(h); return 0;
+        case ID_LOG_OPEN:open_log_folder(h); return 0;
+        case ID_ABOUT:show_about(); return 0;
+        case ID_SIGN:
+            update_configuration_status();
+            if (!IsWindowEnabled(GetDlgItem(h, ID_SIGN))) return 0;
+            process(FALSE);
+            return 0;
+        case ID_VERIFY:
+            update_configuration_status();
+            if (!IsWindowEnabled(GetDlgItem(h, ID_VERIFY))) return 0;
+            process(TRUE);
+            return 0;
+        }break;
+    case WM_DESTROY:
+        if (!save_settings())
+            MessageBoxW(h, L"Some application settings could not be saved.",
+                L"Settings warning", MB_OK | MB_ICONWARNING);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+int WINAPI wWinMain(
+    _In_ HINSTANCE hi,
+    _In_opt_ HINSTANCE prev,
+    _In_ PWSTR cmd,
+    _In_ int show)
+{
+    (void)prev;
+    (void)cmd;
+    g_hinst = hi;
+
+    // Prevent multiple instances of the application.
+    HANDLE hMutex = CreateMutexW(
+        NULL,
+        FALSE,
+        L"Local\\CertumCodeSigningManager2027_SingleInstance"
+    );
+
+    if (hMutex == NULL)
+    {
+        MessageBoxW(
+            NULL,
+            L"Unable to create the application mutex.",
+            L"Certum Code Signing Manager",
+            MB_OK | MB_ICONERROR
+        );
+        return 1;
+    }
+
+    if (GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        CloseHandle(hMutex);
+
+        MessageBoxW(
+            NULL,
+            L"Certum Code Signing Manager is already running.",
+            L"Application Already Running",
+            MB_OK | MB_ICONINFORMATION
+        );
+
+        return 0;
+    }
+
+    // Load the application's custom icon from resources.
+    HICON hAppIcon = LoadIconW(hi, MAKEINTRESOURCEW(IDI_ICON1));
+
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = wndproc;
+    wc.hInstance = hi;
+    wc.lpszClassName = L"CertumCSM";
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hIcon = hAppIcon;
+
+    if (!RegisterClassW(&wc))
+        return 1;
+
+    g_hwnd = CreateWindowExW(
+        0,
+        wc.lpszClassName,
+        L"Certum Code Signing Manager",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        1040,
+        700,
+        NULL,
+        NULL,
+        hi,
+        NULL
+    );
+
+    if (!g_hwnd)
+        return 1;
+
+    /* WM_CREATE runs before CreateWindowExW returns, so g_hwnd is not
+       available while load_settings() executes there. Re-evaluate the
+       action buttons now that the main window handle is valid. */
+    update_configuration_status();
+    refresh_certificate_source_status();
+
+    restore_window_placement(g_hwnd);
+
+    // Set both large and small window icons.
+    if (hAppIcon)
+    {
+        SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)hAppIcon);
+        SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)hAppIcon);
+    }
+
+    ShowWindow(g_hwnd, show);
+    UpdateWindow(g_hwnd);
+
+    MSG msg;
+    while (GetMessageW(&msg, NULL, 0, 0) > 0)
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    return (int)msg.wParam;
+}
+

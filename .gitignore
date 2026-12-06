@@ -1,0 +1,67 @@
+# Visual Studio user-specific files
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.VC.db
+*.VC.VC.opendb
+
+# Build output
+[Bb]in/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+out/
+ipch/
+*.pdb
+*.ilk
+*.obj
+*.pch
+*.idb
+*.tlog/
+*.lastbuildstate
+*.log
+
+# Visual Studio generated files
+*.aps
+*.ncb
+*.sdf
+*.opensdf
+*.cache
+*.opendb
+*.VC.db-shm
+*.VC.db-wal
+
+# Signing material and sensitive configuration
+*.pfx
+*.p12
+*.pvk
+*.key
+*.pem
+*.cer
+*.crt
+*.der
+*.p7b
+*.p7c
+*.sst
+*.spc
+*.pin
+*.secrets
+.env
+.env.*
+
+# Logs, reports and temporary exports
+*.csv
+*TechnicalLog*
+*ReleaseLog*
+*.tmp
+*.bak
+*.old
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+desktop.ini
