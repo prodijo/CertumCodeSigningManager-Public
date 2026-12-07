@@ -1329,7 +1329,7 @@ static BOOL process_name_running(const wchar_t* exeName)
    olisi käytettävissä allekirjoitushetkellä. */
 static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
     wchar_t* providerName, size_t providerCch, BOOL* privateKeyAvailable,
-    BOOL* isCng)
+    DWORD* privateKeyStatus, BOOL* isCng)
 {
     BYTE hash[20];
     HCERTSTORE store = NULL;
@@ -1341,10 +1341,12 @@ static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
     BOOL acquired = FALSE;
     BOOL result = FALSE;
 
-    if (!providerName || providerCch == 0 || !privateKeyAvailable || !isCng)
+    if (!providerName || providerCch == 0 || !privateKeyAvailable ||
+        !privateKeyStatus || !isCng)
         return FALSE;
     providerName[0] = L'\0';
     *privateKeyAvailable = FALSE;
+    *privateKeyStatus = ERROR_SUCCESS;
     *isCng = FALSE;
     if (!parse_sha1(thumbprint, hash)) return FALSE;
 
@@ -1388,6 +1390,9 @@ static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
     if (!CryptAcquireCertificatePrivateKey(cert,
         CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_COMPARE_KEY_FLAG,
         NULL, &keyHandle, &keySpec, &callerFree)) {
+        /* Preserve the Windows status for diagnostics. A failed silent open
+           is not proof that interactive signing will also fail. */
+        *privateKeyStatus = GetLastError();
         if (!providerName[0])
             StringCchCopyW(providerName, providerCch,
                 L"Provider metadata unavailable; private key needs user interaction");
@@ -1544,9 +1549,29 @@ static BOOL system_dll_exists(const wchar_t* dllName, wchar_t* fullPath, size_t 
     return FALSE;
 }
 
+/* Match the SimplySign provider token without depending on letter case.
+   Token boundaries avoid accepting unrelated names such as
+   "NotSimplySignCompatible". Known CSP/KSP names and a standalone
+   SimplySign provider name are all accepted. */
 static BOOL text_contains_simplysign(const wchar_t* value)
 {
-    return value && wcsstr(value, L"SimplySign") != NULL;
+    static const wchar_t token[] = L"SimplySign";
+    const size_t tokenLen = ARRAY_COUNT(token) - 1;
+    const wchar_t* p;
+
+    if (!value || !value[0])
+        return FALSE;
+
+    for (p = value; *p; ++p) {
+        if (_wcsnicmp(p, token, tokenLen) == 0) {
+            BOOL leftBoundary = (p == value) || !iswalnum(p[-1]);
+            wchar_t after = p[tokenLen];
+            BOOL rightBoundary = (after == L'\0') || !iswalnum(after);
+            if (leftBoundary && rightBoundary)
+                return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 /* Tarkista Windowsin älykorttipalvelun kautta lukijat ja kortin läsnäolo.
@@ -1644,17 +1669,18 @@ static void refresh_certificate_source_status(void)
     wchar_t kspPath[512] = L"";
     wchar_t cspPath[512] = L"";
     BOOL privateKeyAvailable = FALSE;
+    DWORD privateKeyStatus = ERROR_SUCCESS;
     BOOL isCng = FALSE;
     BOOL kspRegistered, cspRegistered;
     BOOL pkcsFound, kspDllFound, cspDllFound;
     BOOL simplySignProcess;
     BOOL certPresent;
-    const wchar_t* keyState;
+    wchar_t keyState[192];
     const wchar_t* preference;
 
     GetWindowTextW(g_cert, thumb, (int)ARRAY_COUNT(thumb));
     certPresent = get_certificate_provider_info(thumb, provider,
-        ARRAY_COUNT(provider), &privateKeyAvailable, &isCng);
+        ARRAY_COUNT(provider), &privateKeyAvailable, &privateKeyStatus, &isCng);
     get_smartcard_reader_status(readerStatus, ARRAY_COUNT(readerStatus),
         cardStatus, ARRAY_COUNT(cardStatus));
 
@@ -1675,9 +1701,19 @@ static void refresh_certificate_source_status(void)
 
     preference = g_certificateSource == 1 ? L"Physical Card" :
         (g_certificateSource == 2 ? L"SimplySign (Cloud)" : L"Auto Detect");
-    keyState = !certPresent ? L"Not checked (certificate missing)" :
-        (privateKeyAvailable ? L"Opened silently (no PIN prompt)" :
-            L"Could not open silently; PIN/login may be required");
+    if (!certPresent) {
+        StringCchCopyW(keyState, ARRAY_COUNT(keyState),
+            L"Not checked (certificate missing)");
+    }
+    else if (privateKeyAvailable) {
+        StringCchCopyW(keyState, ARRAY_COUNT(keyState),
+            L"Opened silently (no PIN prompt)");
+    }
+    else {
+        swprintf_s(keyState, ARRAY_COUNT(keyState),
+            L"Silent open unavailable (status 0x%08lX); interactive access may still work",
+            privateKeyStatus);
+    }
 
     /* Keep the main window concise. Full provider/module data is available on demand. */
     swprintf_s(g_certSourceDetails, ARRAY_COUNT(g_certSourceDetails),
@@ -1747,6 +1783,7 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
     BOOL isCng = FALSE;
     BOOL certFound;
     BOOL isSimplySign;
+    DWORD privateKeyStatus = ERROR_SUCCESS;
     const wchar_t* expected;
     wchar_t message[1024];
 
@@ -1754,7 +1791,7 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
         return TRUE; /* Auto: käytä SHA-1:llä yksilöityä Windows-varmennetta. */
 
     certFound = get_certificate_provider_info(thumbprint, provider,
-        ARRAY_COUNT(provider), &privateKeyAvailable, &isCng);
+        ARRAY_COUNT(provider), &privateKeyAvailable, &privateKeyStatus, &isCng);
     if (!certFound) {
         MessageBoxW(g_hwnd,
             L"The configured certificate was not found in Current User\\Personal (MY).\r\n\r\n"
@@ -1792,17 +1829,17 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
             swprintf_s(message, ARRAY_COUNT(message),
                 L"Expected provider: %ls\r\n"
                 L"Windows provider: %ls\r\n\r\n"
-                L"The selected certificate is associated with SimplySign, but Windows could not open its private key silently. Sign in to SimplySign Desktop and complete any required user verification.\r\n\r\n"
+                L"The selected certificate is associated with SimplySign, but Windows could not open its private key silently (status 0x%08lX). This does not by itself prove that interactive access will fail. Sign in to SimplySign Desktop and complete any required user verification.\r\n\r\n"
                 L"Continue and let SignTool test access to the cloud private key?",
-                expected, provider);
+                expected, provider, privateKeyStatus);
         }
         else {
             swprintf_s(message, ARRAY_COUNT(message),
                 L"Expected provider: %ls\r\n"
                 L"Windows provider: %ls\r\n\r\n"
-                L"Windows could not open the private key silently. A card PIN prompt may still be required.\r\n\r\n"
+                L"Windows could not open the private key silently (status 0x%08lX). A card PIN prompt or provider sign-in may still be required.\r\n\r\n"
                 L"Continue and let the signing operation test access to the private key?",
-                expected, provider[0] ? provider : L"Not identified");
+                expected, provider[0] ? provider : L"Not identified", privateKeyStatus);
         }
     }
     else {
