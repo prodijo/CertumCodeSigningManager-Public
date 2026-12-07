@@ -37,7 +37,11 @@ PowerShell `.ps1` files are handled through Windows PowerShell Authenticode cmdl
 Graphical interface for managing code-signing certificates, 
 selecting files, signing executables and verifying digital signatures.
 
-![Certum Code Signing Manager](images/certum-code-signing-manager.png)
+<p align="center">
+  <img src="images/certum-code-signing-manager.png"
+       alt="Certum Code Signing Manager"
+       width="850">
+</p>
 
 ## Requirements
 
