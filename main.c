@@ -70,7 +70,11 @@ static const wchar_t* DEFAULT_TOOL_PATH = L"";
 static const wchar_t* CERT_SHA1 = L"";
 static const wchar_t* TS_URL = L"http://timestamp.digicert.com";
 static const wchar_t* APP_VERSION = L"1.1.3";
-static int g_certificateSource = 0; /* Expected provider: 0=Auto, 1=Physical Card, 2=SimplySign Cloud */
+/* Certificate-source preference is diagnostic/selection metadata only.
+   The existing SignTool signing path remains shared and unchanged. A future
+   cloud backend must be added as a separate implementation and must not alter
+   the physical-card path until it has been independently validated. */
+static int g_certificateSource = 0; /* 0=Auto, 1=Physical Card, 2=SimplySign Cloud */
 static const wchar_t* SETTINGS_KEY = L"Software\\Certum\\CodeSigningManager";
 static wchar_t g_lastFolder[PATH_CAP] = L"";
 static wchar_t g_logFolder[PATH_CAP] = L"";
@@ -1446,19 +1450,74 @@ static BOOL file_exists_w(const wchar_t* path)
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static BOOL system_dll_exists(const wchar_t* dllName, wchar_t* fullPath, size_t pathCch)
+/* Resolve a module next to a registered SimplySign provider DLL. Registry
+   Image values are authoritative installation hints; expand environment
+   variables and accept quoted paths before checking the sibling module. */
+static BOOL find_sibling_module(const wchar_t* imageValue, const wchar_t* dllName,
+    wchar_t* fullPath, size_t pathCch)
 {
-    UINT n;
-    if (!fullPath || pathCch == 0) return FALSE;
+    wchar_t expanded[1024];
+    wchar_t* slash;
+    DWORD n;
+    if (!imageValue || !imageValue[0] || !dllName || !fullPath || pathCch == 0)
+        return FALSE;
     fullPath[0] = L'\0';
-    n = GetSystemDirectoryW(fullPath, (UINT)pathCch);
-    if (n == 0 || n >= pathCch) return FALSE;
-    if (FAILED(StringCchCatW(fullPath, pathCch, L"\\")) ||
-        FAILED(StringCchCatW(fullPath, pathCch, dllName))) {
+    StringCchCopyW(expanded, ARRAY_COUNT(expanded), imageValue);
+    if (expanded[0] == L'"') {
+        size_t len = wcslen(expanded);
+        if (len > 1 && expanded[len - 1] == L'"') {
+            expanded[len - 1] = L'\0';
+            memmove(expanded, expanded + 1, (len - 1) * sizeof(wchar_t));
+        }
+    }
+    n = ExpandEnvironmentStringsW(expanded, fullPath, (DWORD)pathCch);
+    if (n == 0 || n > pathCch) {
+        fullPath[0] = L'\0';
+        return FALSE;
+    }
+    slash = wcsrchr(fullPath, L'\\');
+    if (!slash) {
+        fullPath[0] = L'\0';
+        return FALSE;
+    }
+    slash[1] = L'\0';
+    if (FAILED(StringCchCatW(fullPath, pathCch, dllName))) {
         fullPath[0] = L'\0';
         return FALSE;
     }
     return file_exists_w(fullPath);
+}
+
+/* Search the OS system directory first, then the directories reported by
+   the registered SimplySign KSP/CSP providers. This is diagnostic only: it
+   does not load a provider or change the SignTool signing path. */
+static BOOL system_dll_exists(const wchar_t* dllName, wchar_t* fullPath, size_t pathCch)
+{
+    UINT n;
+    wchar_t image[1024];
+    if (!fullPath || pathCch == 0) return FALSE;
+    fullPath[0] = L'\0';
+
+    n = GetSystemDirectoryW(fullPath, (UINT)pathCch);
+    if (n > 0 && n < pathCch &&
+        SUCCEEDED(StringCchCatW(fullPath, pathCch, L"\\")) &&
+        SUCCEEDED(StringCchCatW(fullPath, pathCch, dllName)) &&
+        file_exists_w(fullPath))
+        return TRUE;
+
+    if (registry_string_value_exists(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Providers\\SimplySign KSP\\UM",
+        L"Image", image, ARRAY_COUNT(image)) &&
+        find_sibling_module(image, dllName, fullPath, pathCch))
+        return TRUE;
+    if (registry_string_value_exists(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\SimplySign CSP",
+        L"Image Path", image, ARRAY_COUNT(image)) &&
+        find_sibling_module(image, dllName, fullPath, pathCch))
+        return TRUE;
+
+    fullPath[0] = L'\0';
+    return FALSE;
 }
 
 static BOOL text_contains_simplysign(const wchar_t* value)
