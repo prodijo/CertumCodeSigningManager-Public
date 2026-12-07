@@ -1362,11 +1362,35 @@ static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
     if (!cert) goto cleanup;
 
     result = TRUE;
+
+    /* Read the provider association from certificate metadata first. This is
+       available even when a silent private-key open is blocked by a PIN/login
+       prompt, and lets Cloud selection reject a physical-card certificate. */
+    {
+        DWORD cbInfo = 0;
+        if (CertGetCertificateContextProperty(cert,
+            CERT_KEY_PROV_INFO_PROP_ID, NULL, &cbInfo) && cbInfo > 0) {
+            PCRYPT_KEY_PROV_INFO keyInfo =
+                (PCRYPT_KEY_PROV_INFO)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cbInfo);
+            if (keyInfo) {
+                DWORD cbInfoRead = cbInfo;
+                if (CertGetCertificateContextProperty(cert,
+                    CERT_KEY_PROV_INFO_PROP_ID, keyInfo, &cbInfoRead) &&
+                    keyInfo->pwszProvName && keyInfo->pwszProvName[0]) {
+                    StringCchCopyW(providerName, providerCch, keyInfo->pwszProvName);
+                    *isCng = (keyInfo->dwProvType == 0);
+                }
+                HeapFree(GetProcessHeap(), 0, keyInfo);
+            }
+        }
+    }
+
     if (!CryptAcquireCertificatePrivateKey(cert,
         CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_COMPARE_KEY_FLAG,
         NULL, &keyHandle, &keySpec, &callerFree)) {
-        StringCchCopyW(providerName, providerCch,
-            L"Private key not available without user interaction");
+        if (!providerName[0])
+            StringCchCopyW(providerName, providerCch,
+                L"Provider metadata unavailable; private key needs user interaction");
         goto cleanup;
     }
 
@@ -1742,6 +1766,20 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
     isSimplySign = text_contains_simplysign(provider);
     expected = g_certificateSource == 2 ? L"SimplySign (Cloud)" : L"Physical Card";
 
+    /* Cloud mode must never silently fall through to a certificate whose
+       associated provider is not SimplySign. The provider preference does not
+       change the CSP/KSP attached to a certificate. */
+    if (g_certificateSource == 2 && !isSimplySign) {
+        swprintf_s(message, ARRAY_COUNT(message),
+            L"Cloud signing was stopped because the selected certificate is not identified as a SimplySign certificate.\r\n\r\n"
+            L"Windows provider: %ls\r\n\r\n"
+            L"The certificate is selected by its SHA-1 thumbprint. Select the SHA-1 thumbprint of the SimplySign certificate in Windows\' Current User\\Personal store. No signing was started.",
+            provider[0] ? provider : L"Provider metadata unavailable");
+        MessageBoxW(g_hwnd, message, L"SimplySign certificate required",
+            MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
     if (privateKeyAvailable && g_certificateSource == 2 && isSimplySign)
         return TRUE;
     if (privateKeyAvailable && g_certificateSource == 1 && !isSimplySign &&
@@ -1750,12 +1788,22 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
         return TRUE;
 
     if (!privateKeyAvailable) {
-        swprintf_s(message, ARRAY_COUNT(message),
-            L"Expected provider: %ls\r\n"
-            L"Windows provider: %ls\r\n\r\n"
-            L"Windows could not open the private key silently. A card PIN prompt or SimplySign login may still be required.\r\n\r\n"
-            L"Continue and let the signing operation test access to the private key?",
-            expected, provider[0] ? provider : L"Not identified");
+        if (g_certificateSource == 2 && isSimplySign) {
+            swprintf_s(message, ARRAY_COUNT(message),
+                L"Expected provider: %ls\r\n"
+                L"Windows provider: %ls\r\n\r\n"
+                L"The selected certificate is associated with SimplySign, but Windows could not open its private key silently. Sign in to SimplySign Desktop and complete any required user verification.\r\n\r\n"
+                L"Continue and let SignTool test access to the cloud private key?",
+                expected, provider);
+        }
+        else {
+            swprintf_s(message, ARRAY_COUNT(message),
+                L"Expected provider: %ls\r\n"
+                L"Windows provider: %ls\r\n\r\n"
+                L"Windows could not open the private key silently. A card PIN prompt may still be required.\r\n\r\n"
+                L"Continue and let the signing operation test access to the private key?",
+                expected, provider[0] ? provider : L"Not identified");
+        }
     }
     else {
         swprintf_s(message, ARRAY_COUNT(message),
