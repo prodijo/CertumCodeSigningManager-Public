@@ -1,11 +1,46 @@
 # Changelog
 
+## 1.1.6-dev (settings and message refinement)
+
+- Store separate certificate SHA-1 fingerprints for Physical Card and SimplySign Cloud modes.
+- Restore the matching fingerprint automatically when the certificate-source selection changes.
+- Migrate an existing legacy `CertificateSHA1` value to the currently selected source on first load, while retaining the legacy value for compatibility with older builds.
+- Clarify the result reason for `.ps1` signing skipped in SimplySign mode; no PowerShell Authenticode signing is attempted in that mode.
+- No version number change. Windows rebuild and runtime tests are required.
+
+## 1.1.6-dev
+
+- Added a user-facing warning when SignTool output indicates that a file is in use or locked by another process.
+- The warning identifies the first affected file (or reports the affected-file count), explains what to close/wait for, and directs users to check the file signature before retrying.
+- Added best-effort detection for common Windows sharing/lock violation messages and HRESULTs; localized/provider-specific errors may not be recognized.
+- Updated README version and documented the SignTool launch workflow, SimplySign policy clarification status, and known limitations.
+- No pre-emptive file-lock probe was added, avoiding false positives from temporary readers such as antivirus scanners.
+- Windows rebuild and runtime validation are required.
+
+## 1.1.5-dev
+
+- Fixed CryptoAPI CSP provider-name retrieval: `CryptGetProvParam(PP_NAME)` returns an ANSI string, which is now converted to UTF-16 before provider detection and display.
+- This fixes corrupted provider text (for example, the SimplySign CSP name) and allows the existing SimplySign provider check to evaluate the actual provider name.
+- Kept the physical-card signing path and existing SignTool invocation unchanged.
+- Windows rebuild and runtime validation are still required.
+
+
 ## 1.1.3-dev
 
 - Added SimplySign and certificate-provider diagnostics.
 - Added Windows smart-card reader and card-presence detection.
 - Added a technical-details window with automatic diagnostics on open and manual refresh.
 - Improved certificate and private-key status messages.
+- Made SimplySign provider-name detection case-insensitive and token-boundary aware.
+- Added the Windows status code from silent private-key access checks to diagnostics and confirmation prompts; a failed silent check does not by itself block interactive signing.
 - Continued development of PowerShell Authenticode signing and verification.
 
 This is a development version. SimplySign cloud signing requires end-to-end validation with an active SimplySign account and client.
+
+## 1.1.4-dev (preliminary)
+
+- Added a pre-sign diagnostic block to the technical log with certificate source, SHA-1, Windows provider, key type, silent private-key access status, SignTool path validation, and timestamp URL.
+- Clarified SimplySign provider mismatch guidance without broadening the provider acceptance rule.
+- Added a Windows validation checklist covering physical-card regression, SimplySign, Auto Detect, preflight checks, logging, and build configurations.
+- No changes to the SignTool command line, physical-card signing path, or SimplySign provider acceptance criteria.
+- Windows build and runtime validation remain pending.

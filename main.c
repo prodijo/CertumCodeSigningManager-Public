@@ -69,8 +69,12 @@ static int g_fileResult[MAX_FILES]; /* 0=pending, 1=success, -1=failed */
 static const wchar_t* DEFAULT_TOOL_PATH = L"";
 static const wchar_t* CERT_SHA1 = L"";
 static const wchar_t* TS_URL = L"http://timestamp.digicert.com";
-static const wchar_t* APP_VERSION = L"1.1.3";
-static int g_certificateSource = 0; /* Expected provider: 0=Auto, 1=Physical Card, 2=SimplySign Cloud */
+static const wchar_t* APP_VERSION = L"1.1.6-dev";
+/* Certificate-source preference selects the expected Windows certificate
+   provider for pre-sign validation. SignTool uses the CSP/KSP bound to the
+   SHA-1-selected certificate; this setting does not migrate or replace it.
+   Keep the physical-card workflow covered by regression tests. */
+static int g_certificateSource = 0; /* 0=Auto, 1=Physical Card, 2=SimplySign Cloud */
 static const wchar_t* SETTINGS_KEY = L"Software\\Certum\\CodeSigningManager";
 static wchar_t g_lastFolder[PATH_CAP] = L"";
 static wchar_t g_logFolder[PATH_CAP] = L"";
@@ -340,18 +344,46 @@ static BOOL discover_signtool(wchar_t* result, size_t cch)
     return FALSE;
 }
 
+static const wchar_t* certificate_sha1_setting_name(int source)
+{
+    if (source == 1) return L"CertificateSHA1_Physical";
+    if (source == 2) return L"CertificateSHA1_SimplySign";
+    return L"CertificateSHA1";
+}
+
+static BOOL read_certificate_sha1_for_source(HKEY key, int source,
+    wchar_t* value, DWORD cch)
+{
+    if (registry_read_string(key, certificate_sha1_setting_name(source), value, cch))
+        return TRUE;
+    /* Auto Detect retains the legacy shared setting. */
+    if (source == 0)
+        return registry_read_string(key, L"CertificateSHA1", value, cch);
+    return FALSE;
+}
+
+static void load_certificate_sha1_for_source(int source)
+{
+    HKEY key = NULL;
+    static wchar_t value[PATH_CAP];
+    value[0] = L'\0';
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        read_certificate_sha1_for_source(key, source, value, ARRAY_COUNT(value));
+        RegCloseKey(key);
+    }
+    SetWindowTextW(g_cert, value);
+}
+
 static void load_settings(void)
 {
     HKEY key = NULL;
-    LONG openResult = RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, KEY_QUERY_VALUE, &key);
+    LONG openResult = RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
     static wchar_t value[PATH_CAP];
     if (openResult == ERROR_SUCCESS) {
         if (registry_read_string(key, L"SignToolPath", value, ARRAY_COUNT(value)) && path_is_signtool(value))
             SetWindowTextW(g_tool, value);
         if (registry_read_string(key, L"SignToolPathMode", value, ARRAY_COUNT(value)))
             g_manualToolPath = (_wcsicmp(value, L"Manual") == 0);
-        if (registry_read_string(key, L"CertificateSHA1", value, ARRAY_COUNT(value)) && value[0])
-            SetWindowTextW(g_cert, value);
         if (registry_read_string(key, L"TimestampURL", value, ARRAY_COUNT(value)) && value[0])
             SetWindowTextW(g_ts, value);
         {
@@ -359,6 +391,15 @@ static void load_settings(void)
             if (registry_read_dword(key, L"CertificateSource", &source) && source <= 2)
                 g_certificateSource = (int)source;
             if (g_certSource) SendMessageW(g_certSource, CB_SETCURSEL, (WPARAM)g_certificateSource, 0);
+            if (!read_certificate_sha1_for_source(key, g_certificateSource, value, ARRAY_COUNT(value))) {
+                /* One-time migration: assign the legacy SHA-1 to the currently selected mode. */
+                if (registry_read_string(key, L"CertificateSHA1", value, ARRAY_COUNT(value)) && value[0]) {
+                    const wchar_t* migratedName = certificate_sha1_setting_name(g_certificateSource);
+                    RegSetValueExW(key, migratedName, 0, REG_SZ, (const BYTE*)value,
+                        (DWORD)((wcslen(value) + 1) * sizeof(wchar_t)));
+                }
+            }
+            if (value[0]) SetWindowTextW(g_cert, value);
         }
         if (registry_read_string(key, L"LastFolder", g_lastFolder, ARRAY_COUNT(g_lastFolder))) {
             DWORD attrs = GetFileAttributesW(g_lastFolder);
@@ -430,8 +471,15 @@ static BOOL save_settings(void)
     }
 
     GetWindowTextW(g_cert, value, (int)ARRAY_COUNT(value));
-    if (RegSetValueExW(key, L"CertificateSHA1", 0, REG_SZ, (const BYTE*)value,
-        (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+    {
+        const wchar_t* activeName = certificate_sha1_setting_name(g_certificateSource);
+        DWORD valueBytes = (DWORD)((wcslen(value) + 1) * sizeof(wchar_t));
+        if (RegSetValueExW(key, activeName, 0, REG_SZ, (const BYTE*)value, valueBytes) != ERROR_SUCCESS)
+            ok = FALSE;
+        /* Keep the legacy value synchronized for backward compatibility with older builds. */
+        if (RegSetValueExW(key, L"CertificateSHA1", 0, REG_SZ, (const BYTE*)value, valueBytes) != ERROR_SUCCESS)
+            ok = FALSE;
+    }
 
     GetWindowTextW(g_ts, value, (int)ARRAY_COUNT(value));
     if (RegSetValueExW(key, L"TimestampURL", 0, REG_SZ, (const BYTE*)value,
@@ -1325,7 +1373,7 @@ static BOOL process_name_running(const wchar_t* exeName)
    olisi käytettävissä allekirjoitushetkellä. */
 static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
     wchar_t* providerName, size_t providerCch, BOOL* privateKeyAvailable,
-    BOOL* isCng)
+    DWORD* privateKeyStatus, BOOL* isCng)
 {
     BYTE hash[20];
     HCERTSTORE store = NULL;
@@ -1337,10 +1385,12 @@ static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
     BOOL acquired = FALSE;
     BOOL result = FALSE;
 
-    if (!providerName || providerCch == 0 || !privateKeyAvailable || !isCng)
+    if (!providerName || providerCch == 0 || !privateKeyAvailable ||
+        !privateKeyStatus || !isCng)
         return FALSE;
     providerName[0] = L'\0';
     *privateKeyAvailable = FALSE;
+    *privateKeyStatus = ERROR_SUCCESS;
     *isCng = FALSE;
     if (!parse_sha1(thumbprint, hash)) return FALSE;
 
@@ -1358,11 +1408,38 @@ static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
     if (!cert) goto cleanup;
 
     result = TRUE;
+
+    /* Read the provider association from certificate metadata first. This is
+       available even when a silent private-key open is blocked by a PIN/login
+       prompt, and lets Cloud selection reject a physical-card certificate. */
+    {
+        DWORD cbInfo = 0;
+        if (CertGetCertificateContextProperty(cert,
+            CERT_KEY_PROV_INFO_PROP_ID, NULL, &cbInfo) && cbInfo > 0) {
+            PCRYPT_KEY_PROV_INFO keyInfo =
+                (PCRYPT_KEY_PROV_INFO)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, cbInfo);
+            if (keyInfo) {
+                DWORD cbInfoRead = cbInfo;
+                if (CertGetCertificateContextProperty(cert,
+                    CERT_KEY_PROV_INFO_PROP_ID, keyInfo, &cbInfoRead) &&
+                    keyInfo->pwszProvName && keyInfo->pwszProvName[0]) {
+                    StringCchCopyW(providerName, providerCch, keyInfo->pwszProvName);
+                    *isCng = (keyInfo->dwProvType == 0);
+                }
+                HeapFree(GetProcessHeap(), 0, keyInfo);
+            }
+        }
+    }
+
     if (!CryptAcquireCertificatePrivateKey(cert,
         CRYPT_ACQUIRE_SILENT_FLAG | CRYPT_ACQUIRE_COMPARE_KEY_FLAG,
         NULL, &keyHandle, &keySpec, &callerFree)) {
-        StringCchCopyW(providerName, providerCch,
-            L"Private key not available without user interaction");
+        /* Preserve the Windows status for diagnostics. A failed silent open
+           is not proof that interactive signing will also fail. */
+        *privateKeyStatus = GetLastError();
+        if (!providerName[0])
+            StringCchCopyW(providerName, providerCch,
+                L"Provider metadata unavailable; private key needs user interaction");
         goto cleanup;
     }
 
@@ -1398,9 +1475,30 @@ static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
         }
     }
     else {
-        DWORD cb = (DWORD)(providerCch * sizeof(wchar_t));
-        if (!CryptGetProvParam((HCRYPTPROV)keyHandle, PP_NAME,
-            (BYTE*)providerName, &cb, 0) || !providerName[0]) {
+        /* CryptGetProvParam(PP_NAME) returns an ANSI string (CHAR), not
+           UTF-16. Writing those bytes directly into a wchar_t buffer corrupts
+           the provider name and prevents SimplySign CSP detection. Read the
+           ANSI value into a byte buffer, then convert it to UTF-16. */
+        DWORD cbAnsi = 0;
+        if (CryptGetProvParam((HCRYPTPROV)keyHandle, PP_NAME,
+                NULL, &cbAnsi, 0) && cbAnsi > 0 && cbAnsi <= 4096) {
+            char* ansiProviderName = (char*)HeapAlloc(
+                GetProcessHeap(), HEAP_ZERO_MEMORY, cbAnsi + 1);
+            if (ansiProviderName) {
+                DWORD cbRead = cbAnsi;
+                if (CryptGetProvParam((HCRYPTPROV)keyHandle, PP_NAME,
+                        (BYTE*)ansiProviderName, &cbRead, 0)) {
+                    ansiProviderName[cbAnsi] = '\0';
+                    if (!MultiByteToWideChar(CP_ACP, 0,
+                            ansiProviderName, -1, providerName,
+                            (int)providerCch)) {
+                        providerName[0] = L'\0';
+                    }
+                }
+                HeapFree(GetProcessHeap(), 0, ansiProviderName);
+            }
+        }
+        if (!providerName[0]) {
             StringCchCopyW(providerName, providerCch,
                 L"CryptoAPI provider (name unavailable)");
         }
@@ -1446,24 +1544,99 @@ static BOOL file_exists_w(const wchar_t* path)
     return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static BOOL system_dll_exists(const wchar_t* dllName, wchar_t* fullPath, size_t pathCch)
+/* Resolve a module next to a registered SimplySign provider DLL. Registry
+   Image values are authoritative installation hints; expand environment
+   variables and accept quoted paths before checking the sibling module. */
+static BOOL find_sibling_module(const wchar_t* imageValue, const wchar_t* dllName,
+    wchar_t* fullPath, size_t pathCch)
 {
-    UINT n;
-    if (!fullPath || pathCch == 0) return FALSE;
+    wchar_t expanded[1024];
+    wchar_t* slash;
+    DWORD n;
+    if (!imageValue || !imageValue[0] || !dllName || !fullPath || pathCch == 0)
+        return FALSE;
     fullPath[0] = L'\0';
-    n = GetSystemDirectoryW(fullPath, (UINT)pathCch);
-    if (n == 0 || n >= pathCch) return FALSE;
-    if (FAILED(StringCchCatW(fullPath, pathCch, L"\\")) ||
-        FAILED(StringCchCatW(fullPath, pathCch, dllName))) {
+    StringCchCopyW(expanded, ARRAY_COUNT(expanded), imageValue);
+    if (expanded[0] == L'"') {
+        size_t len = wcslen(expanded);
+        if (len > 1 && expanded[len - 1] == L'"') {
+            expanded[len - 1] = L'\0';
+            memmove(expanded, expanded + 1, (len - 1) * sizeof(wchar_t));
+        }
+    }
+    n = ExpandEnvironmentStringsW(expanded, fullPath, (DWORD)pathCch);
+    if (n == 0 || n > pathCch) {
+        fullPath[0] = L'\0';
+        return FALSE;
+    }
+    slash = wcsrchr(fullPath, L'\\');
+    if (!slash) {
+        fullPath[0] = L'\0';
+        return FALSE;
+    }
+    slash[1] = L'\0';
+    if (FAILED(StringCchCatW(fullPath, pathCch, dllName))) {
         fullPath[0] = L'\0';
         return FALSE;
     }
     return file_exists_w(fullPath);
 }
 
+/* Search the OS system directory first, then the directories reported by
+   the registered SimplySign KSP/CSP providers. This is diagnostic only: it
+   does not load a provider or change the SignTool signing path. */
+static BOOL system_dll_exists(const wchar_t* dllName, wchar_t* fullPath, size_t pathCch)
+{
+    UINT n;
+    wchar_t image[1024];
+    if (!fullPath || pathCch == 0) return FALSE;
+    fullPath[0] = L'\0';
+
+    n = GetSystemDirectoryW(fullPath, (UINT)pathCch);
+    if (n > 0 && n < pathCch &&
+        SUCCEEDED(StringCchCatW(fullPath, pathCch, L"\\")) &&
+        SUCCEEDED(StringCchCatW(fullPath, pathCch, dllName)) &&
+        file_exists_w(fullPath))
+        return TRUE;
+
+    if (registry_string_value_exists(HKEY_LOCAL_MACHINE,
+        L"SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Providers\\SimplySign KSP\\UM",
+        L"Image", image, ARRAY_COUNT(image)) &&
+        find_sibling_module(image, dllName, fullPath, pathCch))
+        return TRUE;
+    if (registry_string_value_exists(HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Microsoft\\Cryptography\\Defaults\\Provider\\SimplySign CSP",
+        L"Image Path", image, ARRAY_COUNT(image)) &&
+        find_sibling_module(image, dllName, fullPath, pathCch))
+        return TRUE;
+
+    fullPath[0] = L'\0';
+    return FALSE;
+}
+
+/* Match the SimplySign provider token without depending on letter case.
+   Token boundaries avoid accepting unrelated names such as
+   "NotSimplySignCompatible". Known CSP/KSP names and a standalone
+   SimplySign provider name are all accepted. */
 static BOOL text_contains_simplysign(const wchar_t* value)
 {
-    return value && wcsstr(value, L"SimplySign") != NULL;
+    static const wchar_t token[] = L"SimplySign";
+    const size_t tokenLen = ARRAY_COUNT(token) - 1;
+    const wchar_t* p;
+
+    if (!value || !value[0])
+        return FALSE;
+
+    for (p = value; *p; ++p) {
+        if (_wcsnicmp(p, token, tokenLen) == 0) {
+            BOOL leftBoundary = (p == value) || !iswalnum(p[-1]);
+            wchar_t after = p[tokenLen];
+            BOOL rightBoundary = (after == L'\0') || !iswalnum(after);
+            if (leftBoundary && rightBoundary)
+                return TRUE;
+        }
+    }
+    return FALSE;
 }
 
 /* Tarkista Windowsin älykorttipalvelun kautta lukijat ja kortin läsnäolo.
@@ -1561,17 +1734,18 @@ static void refresh_certificate_source_status(void)
     wchar_t kspPath[512] = L"";
     wchar_t cspPath[512] = L"";
     BOOL privateKeyAvailable = FALSE;
+    DWORD privateKeyStatus = ERROR_SUCCESS;
     BOOL isCng = FALSE;
     BOOL kspRegistered, cspRegistered;
     BOOL pkcsFound, kspDllFound, cspDllFound;
     BOOL simplySignProcess;
     BOOL certPresent;
-    const wchar_t* keyState;
+    wchar_t keyState[192];
     const wchar_t* preference;
 
     GetWindowTextW(g_cert, thumb, (int)ARRAY_COUNT(thumb));
     certPresent = get_certificate_provider_info(thumb, provider,
-        ARRAY_COUNT(provider), &privateKeyAvailable, &isCng);
+        ARRAY_COUNT(provider), &privateKeyAvailable, &privateKeyStatus, &isCng);
     get_smartcard_reader_status(readerStatus, ARRAY_COUNT(readerStatus),
         cardStatus, ARRAY_COUNT(cardStatus));
 
@@ -1592,9 +1766,19 @@ static void refresh_certificate_source_status(void)
 
     preference = g_certificateSource == 1 ? L"Physical Card" :
         (g_certificateSource == 2 ? L"SimplySign (Cloud)" : L"Auto Detect");
-    keyState = !certPresent ? L"Not checked (certificate missing)" :
-        (privateKeyAvailable ? L"Opened silently (no PIN prompt)" :
-            L"Could not open silently; PIN/login may be required");
+    if (!certPresent) {
+        StringCchCopyW(keyState, ARRAY_COUNT(keyState),
+            L"Not checked (certificate missing)");
+    }
+    else if (privateKeyAvailable) {
+        StringCchCopyW(keyState, ARRAY_COUNT(keyState),
+            L"Opened silently (no PIN prompt)");
+    }
+    else {
+        swprintf_s(keyState, ARRAY_COUNT(keyState),
+            L"Silent open unavailable (status 0x%08lX); interactive access may still work",
+            privateKeyStatus);
+    }
 
     /* Keep the main window concise. Full provider/module data is available on demand. */
     swprintf_s(g_certSourceDetails, ARRAY_COUNT(g_certSourceDetails),
@@ -1653,10 +1837,48 @@ static void refresh_certificate_source_status(void)
         status(L"Certificate found. Continue with signing to verify that the private key is accessible.");
 }
 
+/* Write non-secret preflight diagnostics. Never log OTPs, PINs, private keys,
+   or authentication tokens. Provider name is diagnostic only; it is not used
+   to broaden the SimplySign acceptance rule. */
+static void log_signing_preflight(const wchar_t* thumbprint,
+    const wchar_t* toolPath, const wchar_t* timestampUrl)
+{
+    static wchar_t provider[256];
+    static wchar_t path[PATH_CAP];
+    BOOL keyAvailable = FALSE, isCng = FALSE;
+    DWORD keyStatus = ERROR_SUCCESS;
+    BOOL certFound = get_certificate_provider_info(thumbprint, provider,
+        ARRAY_COUNT(provider), &keyAvailable, &keyStatus, &isCng);
+    const wchar_t* source = g_certificateSource == 2 ? L"SimplySign Cloud" :
+        (g_certificateSource == 1 ? L"Physical Card" : L"Auto Detect");
+    if (!build_log_file_path(L"CertumTechnicalLog.txt", path, ARRAY_COUNT(path)))
+        return;
+    FILE* f = NULL;
+    if (_wfopen_s(&f, path, L"a, ccs=UTF-8") != 0 || !f) return;
+    SYSTEMTIME t; GetLocalTime(&t);
+    fwprintf(f,
+        L"[PRE-SIGN DIAGNOSTICS %04u-%02u-%02u %02u:%02u:%02u]\r\n"
+        L"Certificate source: %ls\r\nCertificate SHA-1: %ls\r\n"
+        L"Certificate found in Current User\\Personal: %ls\r\n"
+        L"Windows key provider: %ls\r\nKey type: %ls\r\n"
+        L"Silent private-key access: %ls\r\nPrivate-key status: 0x%08lX\r\n"
+        L"SignTool path: %ls\r\nSignTool path validation: %ls\r\n"
+        L"Timestamp URL: %ls\r\n"
+        L"Note: silent key access is diagnostic only; it does not prove interactive signing will fail.\r\n"
+        L"------------------------------------------------------------\r\n",
+        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,
+        source, thumbprint ? thumbprint : L"", certFound ? L"Yes" : L"No",
+        provider[0] ? provider : L"Unavailable",
+        isCng ? L"CNG/KSP" : L"CryptoAPI/CSP",
+        keyAvailable ? L"Available without interaction" : L"Not available silently",
+        keyStatus, toolPath ? toolPath : L"", path_is_signtool(toolPath) ? L"Valid" : L"Invalid",
+        timestampUrl ? timestampUrl : L"");
+    fclose(f);
+}
+
 /* Tarkista valitun varmenteen tarjoaja ennen allekirjoitusta.
    Windows käyttää varmenteeseen sidottua CSP/KSP-palvelua; tämä valinta ei
-   vaihda yksityisen avaimen tarjoajaa. Epäselvässä tilanteessa käyttäjä saa
-   jatkaa tietoisesti, koska SimplySign voi vaatia kirjautumisen/PIN-vahvistuksen. */
+   vaihda yksityisen avaimen tarjoajaa. */
 static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
 {
     wchar_t provider[256] = L"";
@@ -1664,6 +1886,7 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
     BOOL isCng = FALSE;
     BOOL certFound;
     BOOL isSimplySign;
+    DWORD privateKeyStatus = ERROR_SUCCESS;
     const wchar_t* expected;
     wchar_t message[1024];
 
@@ -1671,7 +1894,7 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
         return TRUE; /* Auto: käytä SHA-1:llä yksilöityä Windows-varmennetta. */
 
     certFound = get_certificate_provider_info(thumbprint, provider,
-        ARRAY_COUNT(provider), &privateKeyAvailable, &isCng);
+        ARRAY_COUNT(provider), &privateKeyAvailable, &privateKeyStatus, &isCng);
     if (!certFound) {
         MessageBoxW(g_hwnd,
             L"The configured certificate was not found in Current User\\Personal (MY).\r\n\r\n"
@@ -1683,6 +1906,22 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
     isSimplySign = text_contains_simplysign(provider);
     expected = g_certificateSource == 2 ? L"SimplySign (Cloud)" : L"Physical Card";
 
+    /* Cloud mode must never silently fall through to a certificate whose
+       associated provider is not SimplySign. The provider preference does not
+       change the CSP/KSP attached to a certificate. */
+    if (g_certificateSource == 2 && !isSimplySign) {
+        swprintf_s(message, ARRAY_COUNT(message),
+            L"Cloud signing was stopped because the selected certificate is not identified as a SimplySign certificate.\r\n\r\n"
+            L"Windows provider: %ls\r\n\r\n"
+            L"The certificate is selected by its SHA-1 thumbprint. The source selector does not convert a physical-card certificate into a cloud certificate.\r\n\r\n"
+            L"Sign in to SimplySign Desktop, confirm that the SimplySign certificate is present in Windows Current User\\Personal, and enter that certificate's SHA-1 thumbprint.\r\n\r\n"
+            L"No signing was started.",
+            provider[0] ? provider : L"Provider metadata unavailable");
+        MessageBoxW(g_hwnd, message, L"SimplySign certificate required",
+            MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
     if (privateKeyAvailable && g_certificateSource == 2 && isSimplySign)
         return TRUE;
     if (privateKeyAvailable && g_certificateSource == 1 && !isSimplySign &&
@@ -1691,12 +1930,22 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
         return TRUE;
 
     if (!privateKeyAvailable) {
-        swprintf_s(message, ARRAY_COUNT(message),
-            L"Expected provider: %ls\r\n"
-            L"Windows provider: %ls\r\n\r\n"
-            L"Windows could not open the private key silently. A card PIN prompt or SimplySign login may still be required.\r\n\r\n"
-            L"Continue and let the signing operation test access to the private key?",
-            expected, provider[0] ? provider : L"Not identified");
+        if (g_certificateSource == 2 && isSimplySign) {
+            swprintf_s(message, ARRAY_COUNT(message),
+                L"Expected provider: %ls\r\n"
+                L"Windows provider: %ls\r\n\r\n"
+                L"The selected certificate is associated with SimplySign, but Windows could not open its private key silently (status 0x%08lX). This does not by itself prove that interactive access will fail. Sign in to SimplySign Desktop and complete any required user verification.\r\n\r\n"
+                L"Continue and let SignTool test access to the cloud private key?",
+                expected, provider, privateKeyStatus);
+        }
+        else {
+            swprintf_s(message, ARRAY_COUNT(message),
+                L"Expected provider: %ls\r\n"
+                L"Windows provider: %ls\r\n\r\n"
+                L"Windows could not open the private key silently (status 0x%08lX). A card PIN prompt or provider sign-in may still be required.\r\n\r\n"
+                L"Continue and let the signing operation test access to the private key?",
+                expected, provider[0] ? provider : L"Not identified", privateKeyStatus);
+        }
     }
     else {
         swprintf_s(message, ARRAY_COUNT(message),
@@ -2113,9 +2362,49 @@ static void append_result(wchar_t* buffer, size_t capacity, size_t* used,
     if (n > 0) *used += (size_t)n;
 }
 
+static BOOL contains_text_ci(const wchar_t* text, const wchar_t* token)
+{
+    if (!text || !token || !token[0]) return FALSE;
+    const size_t tokenLen = wcslen(token);
+    for (const wchar_t* p = text; *p; ++p)
+        if (_wcsnicmp(p, token, tokenLen) == 0) return TRUE;
+    return FALSE;
+}
+
+static BOOL is_file_in_use_error(const wchar_t* output)
+{
+    if (!output || !output[0]) return FALSE;
+
+    /* Prefer stable HRESULT identifiers; also recognize common English
+       SignTool/Windows text. SignTool output may be localized, so this is a
+       best-effort classification rather than a definitive lock detector. */
+    if (contains_text_ci(output, L"0x80070020") ||
+        contains_text_ci(output, L"0x80070021") ||
+        contains_text_ci(output, L"32 (0x20)") ||
+        contains_text_ci(output, L"33 (0x21)"))
+        return TRUE;
+
+    static const wchar_t* const phrases[] = {
+        L"being used by another process",
+        L"used by another process",
+        L"sharing violation",
+        L"lock violation",
+        L"file is locked",
+        L"file is in use",
+        L"cannot access the file because it is being used",
+        L"cannot access the file because another process"
+    };
+    for (size_t i = 0; i < ARRAY_COUNT(phrases); ++i)
+        if (contains_text_ci(output, phrases[i])) return TRUE;
+    return FALSE;
+}
+
 static const wchar_t* classify_signtool_error(const wchar_t* output, DWORD exitCode,
     BOOL launched)
 {
+    if (exitCode == ERROR_SHARING_VIOLATION || exitCode == ERROR_LOCK_VIOLATION ||
+        is_file_in_use_error(output))
+        return L"File is in use or locked by another process";
     if (output && wcsstr(output, L"Signing skipped: the file already has a signature from a different certificate"))
         return L"Existing signature belongs to another certificate - skipped safely";
     if (output && wcsstr(output, L"Signing skipped: the existing signature state could not be determined safely"))
@@ -2130,6 +2419,8 @@ static const wchar_t* classify_signtool_error(const wchar_t* output, DWORD exitC
         return L"Existing script signature belongs to another certificate - skipped safely";
     if (output && wcsstr(output, L"existing script signature is invalid or indeterminate"))
         return L"Existing script signature is invalid or indeterminate - skipped safely";
+    if (output && wcsstr(output, L"SimplySign mode does not use PowerShell Authenticode"))
+        return L"PowerShell (.ps1) signing is not supported in SimplySign mode";
     if (output && wcsstr(output, L"PowerShell"))
         return L"PowerShell Authenticode error";
     if (output && (wcsstr(output, L"SignTool.exe was not found") ||
@@ -2518,6 +2809,8 @@ static void process(BOOL verify_only)
         status(L"Signing cancelled: the selected certificate provider was not confirmed.");
         return;
     }
+    if (!verify_only)
+        log_signing_preflight(cert, toolPath, ts);
 
     const size_t reportCap = 1024 * 1024;
     wchar_t* report = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
@@ -2532,6 +2825,9 @@ static void process(BOOL verify_only)
     size_t used = 0;
     int successCount = 0, failedCount = 0, logFailedCount = 0;
     int signSuccess = 0, signFailed = 0, verifySuccess = 0, verifyFailed = 0;
+    int fileInUseCount = 0;
+    static wchar_t firstFileInUse[PATH_CAP];
+    firstFileInUse[0] = L'\0';
     static wchar_t line[PATH_CAP + 256];
     /* Large SignTool output buffers are static to avoid excessive stack usage. */
     static wchar_t signOutput[8192];
@@ -2580,15 +2876,28 @@ static void process(BOOL verify_only)
         else
         {
             if (is_powershell_script(g_files[i])) {
-                status(L"Signing PowerShell scripts with Windows Authenticode. Complete the certificate-provider prompt if shown...");
-                signLaunched = run_powershell_authenticode(g_files[i], cert, ts, TRUE,
-                    signOutput, ARRAY_COUNT(signOutput), &signExit);
-                signOK = signLaunched && signExit == 0;
-                if (signOK) {
-                    verifyPerformed = TRUE;
-                    verifyLaunched = run_powershell_authenticode(g_files[i], cert, ts, FALSE,
-                        verifyOutput, ARRAY_COUNT(verifyOutput), &verifyExit);
-                    verifyOK = verifyLaunched && verifyExit == 0;
+                if (g_certificateSource == 2) {
+                    /* Certum's SimplySign instructions permit signing through
+                       SignTool or JarSigner only. Do not use PowerShell's
+                       Set-AuthenticodeSignature path in SimplySign mode. */
+                    wcscpy_s(signOutput, ARRAY_COUNT(signOutput),
+                        L"Signing skipped: SimplySign mode does not use PowerShell Authenticode. "
+                        L"Certum's documented SimplySign workflow requires SignTool or JarSigner.");
+                    signExit = ERROR_NOT_SUPPORTED;
+                    signLaunched = FALSE;
+                    signOK = FALSE;
+                }
+                else {
+                    status(L"Signing PowerShell scripts with Windows Authenticode. Complete the certificate-provider prompt if shown...");
+                    signLaunched = run_powershell_authenticode(g_files[i], cert, ts, TRUE,
+                        signOutput, ARRAY_COUNT(signOutput), &signExit);
+                    signOK = signLaunched && signExit == 0;
+                    if (signOK) {
+                        verifyPerformed = TRUE;
+                        verifyLaunched = run_powershell_authenticode(g_files[i], cert, ts, FALSE,
+                            verifyOutput, ARRAY_COUNT(verifyOutput), &verifyExit);
+                        verifyOK = verifyLaunched && verifyExit == 0;
+                    }
                 }
             }
             else {
@@ -2695,6 +3004,11 @@ static void process(BOOL verify_only)
             {
                 errorCategory = classify_signtool_error(verifyOutput, verifyExit, verifyLaunched);
                 errorDetails = verifyOutput;
+            }
+            if (_wcsicmp(errorCategory, L"File is in use or locked by another process") == 0) {
+                ++fileInUseCount;
+                if (!firstFileInUse[0])
+                    StringCchCopyW(firstFileInUse, ARRAY_COUNT(firstFileInUse), g_files[i]);
             }
         }
 
@@ -2839,6 +3153,28 @@ static void process(BOOL verify_only)
         swprintf_s(statusText, ARRAY_COUNT(statusText),
             L"Completed successfully: %d file(s).", successCount);
     status(statusText);
+
+    /* Give a direct, actionable explanation for the common executable-in-use
+       failure instead of requiring users to discover it in the technical log. */
+    if (fileInUseCount > 0) {
+        /* Keep the large user-notification buffer out of the stack. */
+        static wchar_t notice[PATH_CAP + 1024];
+        if (fileInUseCount == 1) {
+            swprintf_s(notice, ARRAY_COUNT(notice),
+                L"Windows reported that this file is in use or locked by another process:\r\n\r\n%ls\r\n\r\n"
+                L"Close the application that is using the file. Also wait for any build, installer, update, or security scan to finish, then try again.\r\n\r\n"
+                L"The signing operation failed. Check the file's signature before retrying. Technical details are available in the results and log.",
+                result_file_name(firstFileInUse));
+        }
+        else {
+            swprintf_s(notice, ARRAY_COUNT(notice),
+                L"Windows reported that %d file(s) in the batch are in use or locked by another process.\r\n\r\n"
+                L"Close the applications using those files. Wait for any build, installer, update, or security scan to finish, then try again.\r\n\r\n"
+                L"The failed files are identified in the results and technical log. Check their signatures before retrying.",
+                fileInUseCount);
+        }
+        MessageBoxW(g_hwnd, notice, L"File is in use", MB_OK | MB_ICONWARNING);
+    }
 
     update_action_buttons();
     show_results();
@@ -3184,8 +3520,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == ID_CERT_SOURCE && HIWORD(wp) == CBN_SELCHANGE) {
             int selectedSource = (int)SendMessageW(g_certSource, CB_GETCURSEL, 0, 0);
             if (selectedSource >= 0 && selectedSource <= 2) {
-                g_certificateSource = selectedSource;
+                /* Persist the current field under the old mode before switching. */
                 save_settings();
+                g_certificateSource = selectedSource;
+                load_certificate_sha1_for_source(g_certificateSource);
+                save_settings();
+                update_configuration_status();
                 refresh_certificate_source_status();
             }
             return 0;

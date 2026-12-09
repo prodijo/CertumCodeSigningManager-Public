@@ -1,0 +1,80 @@
+# Certum Code Signing Manager – validation plan
+
+This checklist is intended for Windows/Visual Studio validation. No test below is considered passed until it has been run on the target Windows system.
+
+## 1. Physical smart-card regression
+
+- Select **Physical Card**.
+- Insert the known-working physical smart card and enter its SHA-1 thumbprint.
+- Sign a disposable test executable or other supported PE file.
+- Complete the card/provider prompt if Windows displays one.
+- Confirm signing succeeds and the post-sign certificate thumbprint matches the configured certificate.
+- Run Verify and confirm Windows Authenticode verification succeeds.
+- Repeat with the card removed; confirm the operation fails safely and reports the provider/key-access problem.
+
+## 2. SimplySign certificate selection
+
+- Sign in to SimplySign Desktop using the Certum-provided OTP flow.
+- Confirm the virtual certificate appears in Current User\Personal.
+- Use that certificate's SHA-1 thumbprint, not the physical card's thumbprint.
+- Select **SimplySign (Cloud)** and refresh diagnostics.
+- Confirm the diagnostic report records the provider actually returned by Windows.
+- Confirm a physical-card certificate is rejected in SimplySign mode.
+
+## 3. SimplySign signing
+
+- **Initial end-to-end test passed on 2026-12-09:** the user signed `ConsoleApp1.exe` with the SimplySign certificate; SignTool returned exit code 0, Authenticode verification returned exit code 0, and the signer SHA-1 matched the configured certificate.
+- Repeat with a disposable DLL and a second independent EXE.
+- Repeat after the SimplySign session expires; confirm the user receives a useful provider/session error and can sign in again.
+- Do not use PKCS#11 or PowerShell Set-AuthenticodeSignature for SimplySign signing.
+- Certum's written permission for a third-party application to launch SignTool remains unconfirmed; see the policy note in README.
+
+## 4. Auto Detect
+
+- Select **Auto Detect** with the known-working physical card certificate.
+- Confirm selection remains based on the configured SHA-1 thumbprint and that the existing shared SignTool path is unchanged.
+- Verify the signature and signer identity.
+
+## 5. Preflight diagnostics and logs
+
+- Start a signing attempt and inspect `CertumTechnicalLog.txt`.
+- Confirm the `[PRE-SIGN DIAGNOSTICS]` block records source, SHA-1, certificate presence, provider, key type, silent key-access result/status, SignTool path validation, and timestamp URL.
+- Confirm no PIN, OTP, password, authentication token, or private-key material is written to the log.
+- Test an invalid SignTool path and invalid timestamp URL; confirm signing is stopped before the signing operation starts.
+- Confirm per-file result logs still contain signing and verification outcomes.
+
+## 6. File-in-use user notification
+
+- Use a disposable test executable in a controlled test folder.
+- Keep the file open with an exclusive write/delete lock from a separate test process, then attempt Sign + Verify.
+- Confirm the application reports the file as in use/locked when SignTool returns a recognized sharing/lock error.
+- Confirm the user-facing warning names the affected file and advises closing the application or waiting for build/update/security activity to finish.
+- Confirm the result window and technical log retain the raw SignTool output and error category.
+- Confirm a normal unlocked test executable still signs and verifies successfully.
+- Repeat on a non-English Windows installation if available; file-in-use classification is best-effort and may depend on SignTool/provider output.
+
+## 7. Build and static checks
+
+- Open `CertumCodeSigningManager.sln` in the intended Visual Studio version.
+- Rebuild **Debug x64** and **Release x64**.
+- Resolve compiler errors before runtime testing; review warnings separately.
+- Run the above tests on a Windows machine with the required Windows SDK, SignTool, smart-card middleware, and SimplySign Desktop installed.
+
+## Current status (updated 2026-12-09)
+
+The following end-to-end signing tests have been reported successful by the user on Windows:
+
+- SimplySign + EXE: signing and Authenticode verification passed; signer thumbprint matched the configured SimplySign certificate.
+- SimplySign + DLL: signing and verification passed.
+- Physical Certum card + EXE: signing and verification passed.
+- Physical Certum card + PowerShell `.ps1`: signing and verification passed.
+
+The following validation remains outstanding unless separately completed:
+
+- Auto Detect behavior with both certificate sources available, including confirmation of which certificate is selected.
+- Rebuild of the Certum Code Signing Manager application itself in both Debug x64 and Release x64 using this exact source package.
+- Windows runtime test of the file-in-use notification.
+- SimplySign session-expiry behavior and the remaining negative/preflight tests listed above.
+- Written confirmation from Certum that a third-party application may launch the official SignTool for the described workflow; technical success does not establish policy approval.
+
+The DLL and EXE tests validate signing through the tested Windows environment. They do not replace the application rebuild and remaining regression checks. This environment did not run MSVC, SignTool, a physical smart card, or SimplySign Desktop.
