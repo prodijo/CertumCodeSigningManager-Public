@@ -3821,10 +3821,12 @@ static void layout(HWND h) {
     const int margin = 20;
     const int labelTop = 18;
     const int buttonH = 30;
-    const int buttonY = b - 92;
-    const int signStatusY = b - 58;
-    const int statusY = b - 30;
-    const int statusH = 18;
+    /* Reserve two wrapped status rows below the action buttons. Keep both
+       rows visible at the minimum window size and at higher DPI settings. */
+    const int buttonY = b - 104;
+    const int signStatusY = b - 70;
+    const int statusY = b - 36;
+    const int statusH = 32;
     const int buttonW = 90;
     const int folderButtonW = 100;
     const int buttonGap = 8;
@@ -3870,7 +3872,7 @@ static void layout(HWND h) {
         w - margin - actionW, buttonY, actionW, buttonH);
 
     /* Persistent readiness explanation is separate from transient event status. */
-    DEFER_MOVE(g_signStatus, margin, signStatusY, w - 2 * margin, 22);
+    DEFER_MOVE(g_signStatus, margin, signStatusY, w - 2 * margin, statusH);
     DEFER_MOVE(g_status, margin, statusY, w - 2 * margin, statusH);
 
 #undef DEFER_MOVE
@@ -4179,8 +4181,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         ctl(h, L"BUTTON", L"Defaults", BS_PUSHBUTTON, 422, 0, 90, 30, ID_DEFAULTS);
         ctl(h, L"BUTTON", L"Sign + Verify", BS_DEFPUSHBUTTON | WS_DISABLED, 0, 0, 105, 30, ID_SIGN);
         ctl(h, L"BUTTON", L"Verify only", BS_PUSHBUTTON, 0, 0, 110, 30, ID_VERIFY);
-        g_signStatus = ctl(h, L"STATIC", L"Signing unavailable: configure SignTool, certificate SHA-1 and timestamp URL.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 20, 0, 900, 22, 119);
-        g_status = ctl(h, L"STATIC", L"Ready.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 20, 0, 900, 18, ID_STATUS);
+        g_signStatus = ctl(h, L"STATIC", L"Signing unavailable: configure SignTool, certificate SHA-1 and timestamp URL.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 20, 0, 900, 32, 119);
+        g_status = ctl(h, L"STATIC", L"Ready.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 20, 0, 900, 32, ID_STATUS);
         {
             HMENU menu = CreateMenu();
             HMENU help = CreatePopupMenu();
