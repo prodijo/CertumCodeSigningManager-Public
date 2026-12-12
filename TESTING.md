@@ -31,9 +31,20 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 
 ## 4. Auto Detect
 
-- Select **Auto Detect** with the known-working physical card certificate.
-- Confirm selection remains based on the configured SHA-1 thumbprint and that the existing shared SignTool path is unchanged.
-- Verify the signature and signer identity.
+- Select **Auto Detect** and configure the appropriate source-specific SHA-1 thumbprint(s).
+- With only one distinct source available, confirm the matching configured certificate is selected when the signing operation starts.
+- With both distinct sources available and no reliable automatic distinction, confirm the named source-choice dialog is shown.
+- Confirm the choice applies only to the current operation and the saved Auto Detect preference remains selected.
+- Verify the signature and signer identity, and confirm the existing SignTool path is unchanged.
+
+## 4A. Provider status updates and Auto Detect selection
+
+- Select **Physical Card** with the reader disconnected; confirm the main window reports that no reader is detected.
+- Connect the reader and insert the card; confirm the main-window status updates. Remove the card and disconnect the reader; confirm the status updates again without changing the selected provider.
+- Select **SimplySign (Cloud)**. Sign in, sign out, close SimplySign Desktop, and restart it. Confirm the main-window process-presence hint updates within the configured polling interval. Do not interpret process detection as proof of authentication or cloud-key availability.
+- Select **Auto Detect** with both distinct certificates configured. Exercise the physical-only, SimplySign-only, both-available, and neither-available cases. When the source is ambiguous, confirm the named choice dialog appears and Cancel aborts the operation.
+- Confirm choosing a source in the Auto Detect prompt does not change the saved provider preference or overwrite the separate certificate thumbprints.
+- Confirm Auto Detect's main-window status remains general and does not show stale reader/SimplySign predictions.
 
 ## 5. Preflight diagnostics and logs
 
@@ -60,7 +71,7 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Resolve compiler errors before runtime testing; review warnings separately.
 - Run the above tests on a Windows machine with the required Windows SDK, SignTool, smart-card middleware, and SimplySign Desktop installed.
 
-## Current status (updated 2026-12-09)
+## Current status (updated 2026-12-12)
 
 The following end-to-end signing tests have been reported successful by the user on Windows:
 
@@ -69,7 +80,7 @@ The following end-to-end signing tests have been reported successful by the user
 - Physical Certum card + EXE: signing and verification passed.
 - Physical Certum card + PowerShell `.ps1`: signing and verification passed.
 
-The following validation remains outstanding unless separately completed:
+The following validation remains outstanding unless separately completed. The latest provider-status and Auto Detect changes require the additional tests in section 4A:
 
 - Auto Detect behavior with both certificate sources available, including confirmation of which certificate is selected.
 - Rebuild of the Certum Code Signing Manager application itself in both Debug x64 and Release x64 using this exact source package.

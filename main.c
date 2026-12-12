@@ -1530,9 +1530,9 @@ static BOOL process_name_running(const wchar_t* exeName)
     return found;
 }
 
-/* Hae varmenne ja tarkista yksityisen avaimen tarjoaja ilman PIN-kyselyä.
-   Hiljainen tarkistus ei todista, että älykortin PIN tai SimplySign-istunto
-   olisi käytettävissä allekirjoitushetkellä. */
+/* Retrieve the certificate and inspect its private-key provider without prompting for a PIN.
+   A silent check does not prove that the smart-card PIN or SimplySign session
+   will be available when signing takes place. */
 static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
     wchar_t* providerName, size_t providerCch, BOOL* privateKeyAvailable,
     DWORD* privateKeyStatus, BOOL* isCng)
@@ -1612,8 +1612,8 @@ static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
         DWORD cbName = 0;
         SECURITY_STATUS nst;
         *isCng = TRUE;
-        /* Hae ensin avaimen KSP-kahva ja sen jälkeen KSP:n nimi.
-           Providerin nimi ei ole avaimen "Provider Name" -ominaisuus. */
+        /* Retrieve the key's KSP handle first, then retrieve the KSP name.
+           The provider name is not the key's "Provider Name" property. */
         nst = NCryptGetProperty((NCRYPT_HANDLE)keyHandle,
             L"Provider Handle", (PBYTE)&providerHandle,
             sizeof(providerHandle), &cbProvider, 0);
@@ -1851,8 +1851,8 @@ static BOOL select_auto_operation_certificate(wchar_t* thumbprint, size_t thumbC
     return TRUE;
 }
 
-/* Tarkista SimplySignin Windows-komponenttien rekisteröinnit ja tiedostot.
-   Havaitseminen ei yksin todista, että käyttäjäistunto tai pilviyhteys toimii. */
+/* Check the registration and files of SimplySign's Windows components.
+   Detection alone does not prove that the user session or cloud connection is working. */
 static BOOL registry_string_value_exists(HKEY root, const wchar_t* subKey,
     const wchar_t* valueName, wchar_t* value, size_t valueCch)
 {
@@ -1974,8 +1974,8 @@ static BOOL text_contains_simplysign(const wchar_t* value)
     return FALSE;
 }
 
-/* Tarkista Windowsin älykorttipalvelun kautta lukijat ja kortin läsnäolo.
-   Tämä ei lue PIN-koodia eikä yritä käyttää kortin yksityistä avainta. */
+/* Check reader availability and card presence through the Windows smart-card service.
+   This does not read a PIN or attempt to use the card's private key. */
 static void get_smartcard_reader_status(wchar_t* readerStatus, size_t readerStatusCch,
     wchar_t* cardStatus, size_t cardStatusCch)
 {
@@ -2036,10 +2036,10 @@ static void get_smartcard_reader_status(wchar_t* readerStatus, size_t readerStat
             break;
         }
         if (connectRc == SCARD_E_NO_SMARTCARD) {
-            /* Lukija on olemassa, mutta tässä lukijassa ei ole korttia. */
+            /* A reader is present, but no card is inserted in this reader. */
         }
         else {
-            /* Esim. lukija käytössä toisessa prosessissa tai kortin tila ei selviä. */
+            /* For example, the reader may be in use by another process, or the card state may be unknown. */
             cardStateUnknown = TRUE;
         }
     }
@@ -2278,9 +2278,9 @@ static void log_signing_preflight(const wchar_t* thumbprint,
     fclose(f);
 }
 
-/* Tarkista valitun varmenteen tarjoaja ennen allekirjoitusta.
-   Windows käyttää varmenteeseen sidottua CSP/KSP-palvelua; tämä valinta ei
-   vaihda yksityisen avaimen tarjoajaa. */
+/* Verify the selected certificate's provider before signing.
+   Windows uses the CSP/KSP associated with the certificate; this selection does not
+   change the private-key provider. */
 static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
 {
     wchar_t provider[256] = L"";

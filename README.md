@@ -5,6 +5,14 @@ A native Windows desktop application for Authenticode signing and signature veri
 **Version:** 1.1.6-dev  
 **Status:** Development version; validate on the target Windows environment before production use.
 
+## Documentation
+
+- [User Guide](USER_GUIDE.md) – setup, physical smart-card signing, SimplySign signing, Auto Detect, verification, logs, and troubleshooting.
+- [Testing and Validation Plan](TESTING.md) – Windows build and runtime test checklist.
+- [Security Policy](SECURITY.md) – vulnerability reporting and operational security notes.
+- [Documentation and GitHub Readiness Audit](DOCUMENTATION_AUDIT.md) – repository review findings and publication checklist.
+- [Changelog](CHANGELOG.md) – development history.
+
 ## Features
 
 - Sign and verify supported Windows binary formats using Microsoft SignTool.
