@@ -1,3 +1,4 @@
+#define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commdlg.h>
@@ -10,10 +11,12 @@
 #include <string.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <strsafe.h>
 #include <wincrypt.h>
 #include <ncrypt.h>
 #include <winscard.h>
+#include <winver.h>
 
 /* CNG provider name property; passed as a literal for SDK compatibility. */
 #include <tlhelp32.h>
@@ -26,7 +29,10 @@
 #pragma comment(lib, "Ncrypt.lib")
 #pragma comment(lib, "Wintrust.lib")
 #pragma comment(lib, "Shell32.lib")
+#pragma comment(lib, "Ole32.lib")
+#pragma comment(lib, "Uuid.lib")
 #pragma comment(lib, "Winscard.lib")
+#pragma comment(lib, "Version.lib")
 
 #define ID_TOOL 101
 #define ID_CERT 102
@@ -51,16 +57,21 @@
 #define ID_ADD_FOLDER 114
 #define ID_CERT_SOURCE 115
 #define ID_CERT_SOURCE_STATUS 117
+#define TIMER_SIMPLYSIGN_STATUS 1
+#define SIMPLYSIGN_STATUS_INTERVAL_MS 2000
 #define ID_CERT_DETAILS 118
 #define MAX_FILES 256
 #define PATH_CAP 32768
 #define LOG_MAX_BYTES (5ULL * 1024ULL * 1024ULL)
 #define LOG_RETENTION_DAYS 365
 #define SIGNTOOL_TIMEOUT_MS (5UL * 60UL * 1000UL)
+#define WM_APP_PROCESS_DONE (WM_APP + 41)
+#define WM_APP_STATUS_TEXT (WM_APP + 42)
+#define WM_APP_FILE_RESULT (WM_APP + 43)
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 static HINSTANCE g_hinst;
-static HWND g_hwnd, g_tool, g_cert, g_ts, g_list, g_status;
+static HWND g_hwnd, g_tool, g_cert, g_ts, g_list, g_status, g_signStatus;
 static HWND g_certSource, g_certSourceStatus, g_certSourceLabel;
 static wchar_t g_certSourceDetails[2048] = L"Diagnostics have not been refreshed.";
 static wchar_t g_files[MAX_FILES][PATH_CAP];
@@ -75,15 +86,20 @@ static const wchar_t* APP_VERSION = L"1.1.6-dev";
    SHA-1-selected certificate; this setting does not migrate or replace it.
    Keep the physical-card workflow covered by regression tests. */
 static int g_certificateSource = 0; /* 0=Auto, 1=Physical Card, 2=SimplySign Cloud */
+static int g_autoOperationSource = 0; /* Effective source for the current Auto Detect operation. */
 static const wchar_t* SETTINGS_KEY = L"Software\\Certum\\CodeSigningManager";
 static wchar_t g_lastFolder[PATH_CAP] = L"";
 static wchar_t g_logFolder[PATH_CAP] = L"";
 static BOOL g_manualToolPath = FALSE; /* FALSE = automatically select newest SDK SignTool. */
 
-/* Large scratch buffers in UI routines use static storage to avoid stack exhaustion.
-   These routines are invoked synchronously on the single Win32 UI thread. */
+/* Large scratch buffers use static storage to avoid stack exhaustion.
+   The batch operation runs on a worker thread; UI result presentation is posted
+   back to the main window after processing completes. */
 static wchar_t* g_resultText = NULL;
 static HMODULE g_richEditModule = NULL;
+static HANDLE g_processThread = NULL;
+static volatile LONG g_processRunning = 0;
+static BOOL g_processProducedResults = FALSE;
 
 /* Store only non-secret preferences. Never store a smart-card PIN or private key. */
 static BOOL registry_read_string(HKEY key, const wchar_t* name, wchar_t* value, DWORD cch)
@@ -122,6 +138,7 @@ static BOOL registry_read_dword(HKEY key, const wchar_t* name, DWORD* value)
 
 
 static BOOL save_settings(void);
+static BOOL text_contains_simplysign(const wchar_t* value);
 static void status(const wchar_t* s);
 static void update_configuration_status(void);
 static void update_action_buttons(void);
@@ -220,14 +237,132 @@ static void choose_log_folder(HWND owner)
         L"Log folder", MB_OK | MB_ICONINFORMATION);
 }
 
+/* The signed version resource must identify the original binary as SignTool.
+   This prevents accepting an unrelated Microsoft-signed EXE merely renamed
+   to signtool.exe. The resource is covered by the Authenticode signature. */
+static BOOL has_signtool_original_filename(const wchar_t* path)
+{
+    DWORD ignored = 0;
+    DWORD size = GetFileVersionInfoSizeW(path, &ignored);
+    BYTE* versionData = NULL;
+    VS_FIXEDFILEINFO* fixedInfo = NULL;
+    UINT fixedInfoSize = 0;
+    struct LANGANDCODEPAGE { WORD language; WORD codePage; };
+    struct LANGANDCODEPAGE* translations = NULL;
+    UINT translationBytes = 0;
+    BOOL found = FALSE;
+
+    if (!size) return FALSE;
+    versionData = (BYTE*)HeapAlloc(GetProcessHeap(), 0, size);
+    if (!versionData) return FALSE;
+    if (!GetFileVersionInfoW(path, 0, size, versionData)) goto cleanup;
+    if (!VerQueryValueW(versionData, L"\\", (LPVOID*)&fixedInfo, &fixedInfoSize) ||
+        !fixedInfo || fixedInfoSize < sizeof(VS_FIXEDFILEINFO) ||
+        fixedInfo->dwSignature != 0xFEEF04BD) goto cleanup;
+    if (!VerQueryValueW(versionData, L"\\VarFileInfo\\Translation",
+        (LPVOID*)&translations, &translationBytes) ||
+        !translations || translationBytes < sizeof(*translations)) goto cleanup;
+
+    UINT count = translationBytes / sizeof(*translations);
+    for (UINT i = 0; i < count; ++i) {
+        wchar_t query[96];
+        wchar_t* originalName = NULL;
+        UINT chars = 0;
+        if (FAILED(StringCchPrintfW(query, ARRAY_COUNT(query),
+            L"\\StringFileInfo\\%04x%04x\\OriginalFilename",
+            translations[i].language, translations[i].codePage))) continue;
+        if (VerQueryValueW(versionData, query, (LPVOID*)&originalName, &chars) &&
+            originalName && chars > 1 && _wcsicmp(originalName, L"signtool.exe") == 0) {
+            found = TRUE;
+            break;
+        }
+    }
+cleanup:
+    if (versionData) HeapFree(GetProcessHeap(), 0, versionData);
+    return found;
+}
+
+/* Accept only a validly Authenticode-signed Microsoft SignTool binary. */
+static BOOL signtool_has_microsoft_signature(const wchar_t* path)
+{
+    WINTRUST_FILE_INFO fileInfo;
+    WINTRUST_DATA trustData;
+    GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    LONG trustStatus;
+    HCERTSTORE store = NULL;
+    HCRYPTMSG message = NULL;
+    DWORD encoding = 0, contentType = 0, formatType = 0;
+    DWORD signerInfoSize = 0;
+    PCMSG_SIGNER_INFO signerInfo = NULL;
+    PCCERT_CONTEXT signerCert = NULL;
+    BOOL trustedMicrosoftSigner = FALSE;
+    wchar_t publisher[256];
+
+    ZeroMemory(&fileInfo, sizeof(fileInfo));
+    fileInfo.cbStruct = sizeof(fileInfo);
+    fileInfo.pcwszFilePath = path;
+    ZeroMemory(&trustData, sizeof(trustData));
+    trustData.cbStruct = sizeof(trustData);
+    trustData.dwUIChoice = WTD_UI_NONE;
+    trustData.fdwRevocationChecks = WTD_REVOKE_NONE;
+    trustData.dwUnionChoice = WTD_CHOICE_FILE;
+    trustData.pFile = &fileInfo;
+    trustData.dwStateAction = WTD_STATEACTION_VERIFY;
+    trustData.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+    trustStatus = WinVerifyTrust(NULL, &policy, &trustData);
+    trustData.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(NULL, &policy, &trustData);
+    if (trustStatus != ERROR_SUCCESS) return FALSE;
+
+    if (!CryptQueryObject(CERT_QUERY_OBJECT_FILE, path,
+        CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        CERT_QUERY_FORMAT_FLAG_BINARY, 0, &encoding, &contentType,
+        &formatType, &store, &message, NULL))
+        goto cleanup;
+    if (!message || !CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0,
+        NULL, &signerInfoSize) || signerInfoSize == 0)
+        goto cleanup;
+
+    signerInfo = (PCMSG_SIGNER_INFO)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        signerInfoSize);
+    if (!signerInfo || !CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0,
+        signerInfo, &signerInfoSize))
+        goto cleanup;
+
+    CERT_INFO certInfo;
+    ZeroMemory(&certInfo, sizeof(certInfo));
+    certInfo.Issuer = signerInfo->Issuer;
+    certInfo.SerialNumber = signerInfo->SerialNumber;
+    signerCert = CertFindCertificateInStore(store, encoding, 0,
+        CERT_FIND_SUBJECT_CERT, &certInfo, NULL);
+    if (!signerCert) goto cleanup;
+
+    ZeroMemory(publisher, sizeof(publisher));
+    if (CertGetNameStringW(signerCert, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+        0, NULL, publisher, (DWORD)ARRAY_COUNT(publisher)) > 1 &&
+        _wcsicmp(publisher, L"Microsoft Corporation") == 0)
+        trustedMicrosoftSigner = TRUE;
+
+cleanup:
+    if (signerCert) CertFreeCertificateContext(signerCert);
+    if (signerInfo) HeapFree(GetProcessHeap(), 0, signerInfo);
+    if (message) CryptMsgClose(message);
+    if (store) CertCloseStore(store, 0);
+    return trustedMicrosoftSigner;
+}
+
 static BOOL path_is_signtool(const wchar_t* path)
 {
     if (!path || !path[0]) return FALSE;
     const wchar_t* base = wcsrchr(path, L'\\');
     base = base ? base + 1 : path;
     DWORD attrs = GetFileAttributesW(path);
-    return _wcsicmp(base, L"signtool.exe") == 0 &&
-        attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+    if (_wcsicmp(base, L"signtool.exe") != 0 ||
+        attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY))
+        return FALSE;
+    return signtool_has_microsoft_signature(path) &&
+        has_signtool_original_filename(path);
 }
 
 static BOOL try_signtool_candidate(const wchar_t* path, wchar_t* result, size_t cch)
@@ -548,7 +683,23 @@ static void restore_window_placement(HWND hwnd)
         SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
-static void status(const wchar_t* s) { SetWindowTextW(g_status, s); }
+/* SetWindowTextW marshals WM_SETTEXT to the status control's owning UI thread. */
+static void status(const wchar_t* s)
+{
+    if (!g_status || !s) return;
+    /* Worker threads must never update a Win32 control directly. */
+    if (GetCurrentThreadId() != GetWindowThreadProcessId(g_hwnd, NULL)) {
+        size_t bytes = (wcslen(s) + 1) * sizeof(wchar_t);
+        wchar_t* copy = (wchar_t*)HeapAlloc(GetProcessHeap(), 0, bytes);
+        if (copy) {
+            memcpy(copy, s, bytes);
+            if (!PostMessageW(g_hwnd, WM_APP_STATUS_TEXT, 0, (LPARAM)copy))
+                HeapFree(GetProcessHeap(), 0, copy);
+        }
+        return;
+    }
+    SetWindowTextW(g_status, s);
+}
 
 static void restore_default_settings(void)
 {
@@ -1313,12 +1464,23 @@ static BOOL run_powershell_authenticode(const wchar_t* filePath,
     CloseHandle(file);
     if (!writeOk) { DeleteFileW(scriptPath); wcscpy_s(output, outputCap, L"Could not write the temporary PowerShell script completely."); return FALSE; }
 
-    if (swprintf_s(command, ARRAY_COUNT(command), L"powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%ls\"", scriptPath) < 0) {
+    wchar_t systemDirectory[MAX_PATH];
+    wchar_t powershellPath[MAX_PATH];
+    UINT systemLength = GetSystemDirectoryW(systemDirectory, ARRAY_COUNT(systemDirectory));
+    if (!systemLength || systemLength >= ARRAY_COUNT(systemDirectory) ||
+        swprintf_s(powershellPath, ARRAY_COUNT(powershellPath),
+            L"%ls\\WindowsPowerShell\\v1.0\\powershell.exe", systemDirectory) < 0 ||
+        GetFileAttributesW(powershellPath) == INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(scriptPath);
+        wcscpy_s(output, outputCap, L"Windows PowerShell could not be located in the system directory.");
+        return FALSE;
+    }
+    if (swprintf_s(command, ARRAY_COUNT(command), L"\"%ls\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%ls\"", powershellPath, scriptPath) < 0) {
         DeleteFileW(scriptPath); wcscpy_s(output, outputCap, L"PowerShell command line is too long."); return FALSE;
     }
     STARTUPINFOW si; PROCESS_INFORMATION pi;
     ZeroMemory(&si, sizeof(si)); ZeroMemory(&pi, sizeof(pi)); si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    BOOL created = CreateProcessW(NULL, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    BOOL created = CreateProcessW(powershellPath, command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
     if (!created) {
         DWORD err = GetLastError(); DeleteFileW(scriptPath);
         swprintf_s(output, outputCap, L"Could not start Windows PowerShell. Windows error: %lu", (unsigned long)err);
@@ -1514,6 +1676,179 @@ cleanup:
     if (cert) CertFreeCertificateContext(cert);
     if (store) CertCloseStore(store, 0);
     return result;
+}
+
+/* Forward declaration: Auto Detect uses the smart-card status helper below. */
+static void get_smartcard_reader_status(wchar_t* readerStatus, size_t readerStatusCch,
+    wchar_t* cardStatus, size_t cardStatusCch);
+
+/* In Auto Detect, ask only when both separately configured certificates are
+   present and their Windows provider metadata identifies distinct sources.
+   The choice is operation-local: it does not change the saved Auto setting. */
+#define CERT_CHOICE_CLASS L"CertumCSMCertificateChoice"
+#define CERT_CHOICE_CLOUD 1001
+#define CERT_CHOICE_PHYSICAL 1002
+#define CERT_CHOICE_CANCEL 1003
+static int g_certificateChoiceResult = 0;
+
+/* Native Win32 dialog: avoids TaskDialogIndirect and its Comctl32 v6
+   activation-context/ordinal dependency on target machines. */
+static LRESULT CALLBACK certificate_choice_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    switch (m) {
+    case WM_CREATE: {
+        HINSTANCE instance = (HINSTANCE)GetWindowLongPtrW(h, GWLP_HINSTANCE);
+        CreateWindowExW(0, L"STATIC",
+            L"Auto Detect found two configured signing certificates.\r\n\r\nChoose the certificate for this signing operation:",
+            WS_CHILD | WS_VISIBLE, 22, 20, 430, 58, h, NULL, instance, NULL);
+        CreateWindowExW(0, L"BUTTON", L"SimplySign (Cloud)",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            22, 94, 205, 38, h, (HMENU)(INT_PTR)CERT_CHOICE_CLOUD, instance, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Physical Card",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            240, 94, 205, 38, h, (HMENU)(INT_PTR)CERT_CHOICE_PHYSICAL, instance, NULL);
+        CreateWindowExW(0, L"BUTTON", L"Cancel",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            365, 150, 80, 28, h, (HMENU)(INT_PTR)CERT_CHOICE_CANCEL, instance, NULL);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == CERT_CHOICE_CLOUD || LOWORD(wp) == CERT_CHOICE_PHYSICAL) {
+            g_certificateChoiceResult = LOWORD(wp);
+            DestroyWindow(h);
+            return 0;
+        }
+        if (LOWORD(wp) == CERT_CHOICE_CANCEL) {
+            g_certificateChoiceResult = CERT_CHOICE_CANCEL;
+            DestroyWindow(h);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        g_certificateChoiceResult = CERT_CHOICE_CANCEL;
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static int show_certificate_choice_dialog(void)
+{
+    WNDCLASSW wc = { 0 };
+    HWND dlg;
+    MSG msg;
+    RECT owner, wr;
+    wc.lpfnWndProc = certificate_choice_proc;
+    wc.hInstance = g_hinst;
+    wc.lpszClassName = CERT_CHOICE_CLASS;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    wc.hIcon = LoadIconW(NULL, IDI_QUESTION);
+    if (!GetClassInfoW(g_hinst, CERT_CHOICE_CLASS, &wc) &&
+        !RegisterClassW(&wc)) return CERT_CHOICE_CANCEL;
+    g_certificateChoiceResult = 0;
+    dlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        CERT_CHOICE_CLASS, L"Select certificate source",
+        WS_POPUP | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT, CW_USEDEFAULT, 480, 235, g_hwnd, NULL, g_hinst, NULL);
+    if (!dlg) return CERT_CHOICE_CANCEL;
+    SendMessageW(dlg, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+    GetWindowRect(g_hwnd, &owner);
+    GetWindowRect(dlg, &wr);
+    SetWindowPos(dlg, NULL,
+        owner.left + ((owner.right-owner.left)-(wr.right-wr.left))/2,
+        owner.top + ((owner.bottom-owner.top)-(wr.bottom-wr.top))/2,
+        0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    EnableWindow(g_hwnd, FALSE);
+    ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    while (IsWindow(dlg) && GetMessageW(&msg, NULL, 0, 0) > 0) {
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(g_hwnd, TRUE);
+    SetActiveWindow(g_hwnd);
+    return g_certificateChoiceResult;
+}
+
+static BOOL select_auto_operation_certificate(wchar_t* thumbprint, size_t thumbCch)
+{
+    HKEY key = NULL;
+    wchar_t physical[128] = L"";
+    wchar_t cloud[128] = L"";
+    wchar_t physicalProvider[256] = L"";
+    wchar_t cloudProvider[256] = L"";
+    BOOL privateKey = FALSE, isCng = FALSE;
+    DWORD keyStatus = ERROR_SUCCESS;
+    BOOL physicalOk = FALSE, cloudOk = FALSE;
+    BOOL simplySignRunning;
+    wchar_t readerStatus[128] = L"Not checked";
+    wchar_t cardStatus[128] = L"Not checked";
+    int clicked = 0;
+
+    g_autoOperationSource = 0;
+    if (g_certificateSource != 0) return TRUE;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0,
+            KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        return TRUE;
+
+    registry_read_string(key, L"CertificateSHA1_Physical", physical,
+        ARRAY_COUNT(physical));
+    registry_read_string(key, L"CertificateSHA1_SimplySign", cloud,
+        ARRAY_COUNT(cloud));
+    RegCloseKey(key);
+
+    if (physical[0] && get_certificate_provider_info(physical, physicalProvider,
+            ARRAY_COUNT(physicalProvider), &privateKey, &keyStatus, &isCng) &&
+        !text_contains_simplysign(physicalProvider))
+        physicalOk = TRUE;
+
+    privateKey = FALSE; isCng = FALSE; keyStatus = ERROR_SUCCESS;
+    if (cloud[0] && get_certificate_provider_info(cloud, cloudProvider,
+            ARRAY_COUNT(cloudProvider), &privateKey, &keyStatus, &isCng) &&
+        text_contains_simplysign(cloudProvider))
+        cloudOk = TRUE;
+
+    if (!physicalOk || !cloudOk || _wcsicmp(physical, cloud) == 0)
+        return TRUE;
+
+    simplySignRunning = process_name_running(L"SimplySign.exe") ||
+        process_name_running(L"SimplySignDesktop.exe") ||
+        process_name_running(L"SimplySign.Desktop.exe");
+    get_smartcard_reader_status(readerStatus, ARRAY_COUNT(readerStatus),
+        cardStatus, ARRAY_COUNT(cardStatus));
+
+    /* A configured SimplySign certificate is not evidence that the cloud
+       session is available. If SimplySign is down while a physical card is
+       present, use the physical certificate without prompting. */
+    if (!simplySignRunning && wcscmp(cardStatus, L"Card detected") == 0) {
+        StringCchCopyW(thumbprint, thumbCch, physical);
+        g_autoOperationSource = 1;
+        return TRUE;
+    }
+    /* If only the SimplySign session is available, select it directly. */
+    if (simplySignRunning && wcscmp(cardStatus, L"Card detected") != 0) {
+        StringCchCopyW(thumbprint, thumbCch, cloud);
+        g_autoOperationSource = 2;
+        return TRUE;
+    }
+
+    clicked = show_certificate_choice_dialog();
+    if (clicked == CERT_CHOICE_CANCEL || clicked == 0)
+        return FALSE;
+
+    if (clicked == CERT_CHOICE_CLOUD) {
+        StringCchCopyW(thumbprint, thumbCch, cloud);
+        g_autoOperationSource = 2;
+    }
+    else if (clicked == CERT_CHOICE_PHYSICAL) {
+        StringCchCopyW(thumbprint, thumbCch, physical);
+        g_autoOperationSource = 1;
+    }
+    else return FALSE;
+    return TRUE;
 }
 
 /* Tarkista SimplySignin Windows-komponenttien rekisteröinnit ja tiedostot.
@@ -1740,6 +2075,7 @@ static void refresh_certificate_source_status(void)
     BOOL pkcsFound, kspDllFound, cspDllFound;
     BOOL simplySignProcess;
     BOOL certPresent;
+    BOOL possibleSimplySignVirtualCard;
     wchar_t keyState[192];
     const wchar_t* preference;
 
@@ -1763,6 +2099,16 @@ static void refresh_certificate_source_status(void)
     pkcsFound = system_dll_exists(L"SimplySignPKCS.dll", pkcsPath, ARRAY_COUNT(pkcsPath));
     kspDllFound = system_dll_exists(L"SimplySignKSP.dll", kspPath, ARRAY_COUNT(kspPath));
     cspDllFound = system_dll_exists(L"SimplySignCSP.dll", cspPath, ARRAY_COUNT(cspPath));
+
+    /* A certificate associated with Microsoft's generic smart-card KSP may
+       be backed by a physical card OR by a virtual smart card exposed by
+       SimplySign. The running SimplySign process and installed providers are
+       supporting evidence only; they must never override the certificate's
+       own provider association. Report this as a possible virtual-card case. */
+    possibleSimplySignVirtualCard = certPresent &&
+        _wcsicmp(provider, L"Microsoft Smart Card Key Storage Provider") == 0 &&
+        simplySignProcess && kspRegistered && kspDllFound &&
+        _wcsicmp(readerStatus, L"No reader detected") == 0;
 
     preference = g_certificateSource == 1 ? L"Physical Card" :
         (g_certificateSource == 2 ? L"SimplySign (Cloud)" : L"Auto Detect");
@@ -1804,28 +2150,52 @@ static void refresh_certificate_source_status(void)
         cspDllFound ? L"Found" : L"Not found");
 
     if (g_certificateSource == 1) {
-        if (!certPresent)
-            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate not found. Check that the Certum card is inserted and the certificate SHA-1 is correct.");
-        else if (privateKeyAvailable)
-            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found. The private key is available without a PIN prompt. The signing operation will confirm card access.");
-        else
-            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found. A PIN or card confirmation may be required when signing.");
+        if (!certPresent) {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"Physical Card is selected, but the configured certificate was not found. Check the certificate SHA-1 and Windows certificate store.");
+        }
+        else if (_wcsicmp(readerStatus, L"No reader detected") == 0) {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"Physical Card is selected, but no smart-card reader is detected. Connect the reader before signing.");
+        }
+        else if (_wcsicmp(cardStatus, L"No card inserted") == 0) {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"Physical Card is selected. A reader is detected, but no smart card is inserted.");
+        }
+        else if (_wcsicmp(cardStatus, L"Card detected") == 0) {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"Physical Card is selected and a smart card is detected. A PIN or card confirmation may be required when signing.");
+        }
+        else {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"Physical Card is selected. The reader is detected, but card availability could not be determined. Check the card before signing.");
+        }
     }
     else if (g_certificateSource == 2) {
-        if (!certPresent)
-            StringCchCopyW(report, ARRAY_COUNT(report), L"Cloud certificate not found. Sign in to SimplySign and check that the certificate is available in Windows.");
-        else if (text_contains_simplysign(provider))
-            StringCchCopyW(report, ARRAY_COUNT(report), L"SimplySign certificate found. Make sure SimplySign is signed in; cloud-key access will be checked during signing.");
-        else
-            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found, but Windows does not identify its key provider as SimplySign. The provider preference does not switch the certificate's key provider.");
+        if (!certPresent) {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"SimplySign (Cloud) is selected, but the configured certificate was not found. Sign in to SimplySign and check the Windows certificate store.");
+        }
+        else if (!simplySignProcess) {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"SimplySign (Cloud) is selected, but SimplySign Desktop is not detected. Start SimplySign and sign in before signing.");
+        }
+        else if (text_contains_simplysign(provider)) {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"SimplySign (Cloud) is selected. SimplySign Desktop is detected; sign-in and cloud-key access will be checked when signing starts.");
+        }
+        else {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"SimplySign (Cloud) is selected, but the certificate provider is not identified as SimplySign. Check the configured certificate SHA-1.");
+        }
     }
     else {
-        if (!certPresent)
-            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate not found. Check the SHA-1 thumbprint and Windows certificate store.");
-        else if (privateKeyAvailable)
-            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found. Windows opened its private key without prompting. The signing operation will confirm actual key access.");
-        else
-            StringCchCopyW(report, ARRAY_COUNT(report), L"Certificate found. A PIN or provider sign-in may be required when signing.");
+        /* Auto Detect is a signing-time decision. Do not show device/provider
+           predictions in the main window: they can become stale as readers
+           are connected or SimplySign starts/stops. Live diagnostics remain
+           available in the Technical details window. */
+        StringCchCopyW(report, ARRAY_COUNT(report),
+            L"Automatic certificate selection is enabled. The certificate source will be determined when signing starts.");
     }
     if (g_certSourceStatus) SetWindowTextW(g_certSourceStatus, report);
 
@@ -1835,6 +2205,38 @@ static void refresh_certificate_source_status(void)
         status(L"Certificate found. Private-key access may require a PIN or provider sign-in during signing.");
     else
         status(L"Certificate found. Continue with signing to verify that the private key is accessible.");
+}
+
+/* SimplySign can log out or exit without generating WM_DEVICECHANGE.
+   Poll only its process presence for the concise main-window hint. Do not
+   run full certificate/private-key diagnostics on every timer tick. */
+static void refresh_simplysign_main_status(void)
+{
+    wchar_t report[512];
+    wchar_t thumb[128] = L"";
+    BOOL simplySignProcess;
+
+    if (!g_certSourceStatus || g_certificateSource != 2)
+        return;
+
+    GetWindowTextW(g_cert, thumb, (int)ARRAY_COUNT(thumb));
+    simplySignProcess = process_name_running(L"SimplySign.exe") ||
+        process_name_running(L"SimplySignDesktop.exe") ||
+        process_name_running(L"SimplySign.Desktop.exe");
+
+    if (!thumb[0]) {
+        StringCchCopyW(report, ARRAY_COUNT(report),
+            L"SimplySign (Cloud) is selected, but no certificate SHA-1 is configured.");
+    }
+    else if (!simplySignProcess) {
+        StringCchCopyW(report, ARRAY_COUNT(report),
+            L"SimplySign (Cloud) is selected, but SimplySign Desktop is not detected. Start the application and sign in before signing.");
+    }
+    else {
+        StringCchCopyW(report, ARRAY_COUNT(report),
+            L"SimplySign (Cloud) is selected. SimplySign Desktop is detected; sign-in and cloud-key access will be checked when signing starts.");
+    }
+    SetWindowTextW(g_certSourceStatus, report);
 }
 
 /* Write non-secret preflight diagnostics. Never log OTPs, PINs, private keys,
@@ -1890,9 +2292,6 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
     const wchar_t* expected;
     wchar_t message[1024];
 
-    if (g_certificateSource == 0)
-        return TRUE; /* Auto: käytä SHA-1:llä yksilöityä Windows-varmennetta. */
-
     certFound = get_certificate_provider_info(thumbprint, provider,
         ARRAY_COUNT(provider), &privateKeyAvailable, &privateKeyStatus, &isCng);
     if (!certFound) {
@@ -1904,12 +2303,29 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
     }
 
     isSimplySign = text_contains_simplysign(provider);
-    expected = g_certificateSource == 2 ? L"SimplySign (Cloud)" : L"Physical Card";
+    if (g_certificateSource == 0 && g_autoOperationSource == 0) {
+        /* Auto Detect identifies SimplySign from the certificate's actual
+           Windows provider. It does not infer a physical card merely because
+           SimplySign was not found; the certificate's CSP/KSP remains authoritative. */
+        if (isSimplySign && !privateKeyAvailable) {
+            swprintf_s(message, ARRAY_COUNT(message),
+                L"Auto Detect identified a SimplySign Cloud certificate. Windows could not open its private key silently (status 0x%08lX).\r\n\r\n"
+                L"Sign in to SimplySign Desktop and confirm that the cloud certificate is available.\r\n\r\n"
+                L"Continue and let SignTool test access to the cloud private key?",
+                privateKeyStatus);
+            return MessageBoxW(g_hwnd, message, L"SimplySign cloud access",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+        }
+        return TRUE;
+    }
+
+    expected = (g_certificateSource == 2 || g_autoOperationSource == 2) ?
+        L"SimplySign (Cloud)" : L"Physical Card";
 
     /* Cloud mode must never silently fall through to a certificate whose
        associated provider is not SimplySign. The provider preference does not
        change the CSP/KSP attached to a certificate. */
-    if (g_certificateSource == 2 && !isSimplySign) {
+    if ((g_certificateSource == 2 || g_autoOperationSource == 2) && !isSimplySign) {
         swprintf_s(message, ARRAY_COUNT(message),
             L"Cloud signing was stopped because the selected certificate is not identified as a SimplySign certificate.\r\n\r\n"
             L"Windows provider: %ls\r\n\r\n"
@@ -1922,7 +2338,7 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
         return FALSE;
     }
 
-    if (privateKeyAvailable && g_certificateSource == 2 && isSimplySign)
+    if (privateKeyAvailable && (g_certificateSource == 2 || g_autoOperationSource == 2) && isSimplySign)
         return TRUE;
     if (privateKeyAvailable && g_certificateSource == 1 && !isSimplySign &&
         provider[0] && !wcsstr(provider, L"unavailable") &&
@@ -1930,7 +2346,7 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
         return TRUE;
 
     if (!privateKeyAvailable) {
-        if (g_certificateSource == 2 && isSimplySign) {
+        if ((g_certificateSource == 2 || g_autoOperationSource == 2) && isSimplySign) {
             swprintf_s(message, ARRAY_COUNT(message),
                 L"Expected provider: %ls\r\n"
                 L"Windows provider: %ls\r\n\r\n"
@@ -1939,12 +2355,11 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
                 expected, provider, privateKeyStatus);
         }
         else {
-            swprintf_s(message, ARRAY_COUNT(message),
-                L"Expected provider: %ls\r\n"
-                L"Windows provider: %ls\r\n\r\n"
-                L"Windows could not open the private key silently (status 0x%08lX). A card PIN prompt or provider sign-in may still be required.\r\n\r\n"
-                L"Continue and let the signing operation test access to the private key?",
-                expected, provider[0] ? provider : L"Not identified", privateKeyStatus);
+            /* Physical-card providers commonly require an interactive PIN.
+               A failed silent open is diagnostic only; let SignTool request
+               the PIN and report any real key-access failure during signing. */
+            status(L"Physical-card private key requires interactive access. Continue with signing; Windows may request the card PIN.");
+            return TRUE;
         }
     }
     else {
@@ -2094,6 +2509,70 @@ static void add_folder(void)
     wcscpy_s(g_lastFolder, ARRAY_COUNT(g_lastFolder), folder);
     save_settings();
     show_add_counts(L"Folder scan complete (subfolders were not scanned).", &counts);
+}
+
+/* Use the classic common dialog. Supply the complete current file path in
+   lpstrFile and leave lpstrInitialDir NULL. Windows otherwise may prefer the
+   common-dialog MRU folder over lpstrInitialDir, which caused Browse to reopen
+   the directory used by an earlier test. */
+static BOOL browse_for_signtool(HWND owner, const wchar_t* currentPath,
+    wchar_t* selectedPath, size_t selectedCch, DWORD* dialogError)
+{
+    OPENFILENAMEW ofn;
+    wchar_t* fileBuffer = NULL;
+    size_t pathLen = 0;
+    BOOL result = FALSE;
+
+    if (dialogError) *dialogError = 0;
+    if (!selectedPath || selectedCch == 0) return FALSE;
+    selectedPath[0] = L'\0';
+
+    /* PATH_CAP is large (32K WCHARs); keep this buffer off the stack. */
+    fileBuffer = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        (size_t)PATH_CAP * sizeof(wchar_t));
+    if (!fileBuffer) {
+        if (dialogError) *dialogError = ERROR_NOT_ENOUGH_MEMORY;
+        return FALSE;
+    }
+    ZeroMemory(&ofn, sizeof(ofn));
+
+    /* A complete path in lpstrFile takes precedence over the dialog's
+       remembered folder. Do not also set lpstrInitialDir. */
+    if (currentPath && currentPath[0]) {
+        pathLen = wcsnlen_s(currentPath, PATH_CAP);
+        if (pathLen > 0 && pathLen < PATH_CAP) {
+            if (FAILED(StringCchCopyW(fileBuffer, PATH_CAP, currentPath)))
+                fileBuffer[0] = L'\0';
+        }
+    }
+    if (!fileBuffer[0])
+        StringCchCopyW(fileBuffer, PATH_CAP, L"signtool.exe");
+
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"SignTool executable (signtool.exe)\0signtool.exe\0Executable files (*.exe)\0*.exe\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = fileBuffer;
+    ofn.nMaxFile = PATH_CAP;
+    ofn.lpstrInitialDir = NULL;
+    ofn.lpstrTitle = L"Select Windows SDK SignTool";
+    ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
+        OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+
+    if (!GetOpenFileNameW(&ofn)) {
+        DWORD err = CommDlgExtendedError();
+        if (dialogError) *dialogError = err;
+        goto cleanup; /* err == 0 means the user cancelled. */
+    }
+
+    if (FAILED(StringCchCopyW(selectedPath, selectedCch, fileBuffer))) {
+        if (dialogError) *dialogError = ERROR_INSUFFICIENT_BUFFER;
+        goto cleanup;
+    }
+    result = TRUE;
+
+cleanup:
+    HeapFree(GetProcessHeap(), 0, fileBuffer);
+    return result;
 }
 
 static void add_files(void)
@@ -2524,7 +3003,7 @@ static void update_configuration_status(void)
     BOOL timestampValid;
     BOOL needsSignTool = FALSE;
 
-    if (!g_status || !g_tool || !g_cert || !g_ts)
+    if (!g_signStatus || !g_tool || !g_cert || !g_ts)
         return;
 
     GetWindowTextW(g_tool, toolPath, (int)ARRAY_COUNT(toolPath));
@@ -2540,17 +3019,17 @@ static void update_configuration_status(void)
     update_action_buttons();
 
     if (!shaPresent && (!toolReady || needsSignTool))
-        status(L"Configuration incomplete: certificate SHA-1 is missing; SignTool may also be required for binary files.");
+        SetWindowTextW(g_signStatus, L"Configuration incomplete: certificate SHA-1 is missing; SignTool may also be required for binary files.");
     else if (needsSignTool && !toolReady)
-        status(L"SignTool not found. PowerShell-only batches can still use Windows Authenticode; select SignTool for binary files.");
+        SetWindowTextW(g_signStatus, L"SignTool not found. PowerShell-only batches can still use Windows Authenticode; select SignTool for binary files.");
     else if (!shaPresent)
-        status(L"Certificate SHA-1 is missing. Enter the 40-character thumbprint before signing.");
+        SetWindowTextW(g_signStatus, L"Certificate SHA-1 is missing. Enter the 40-character thumbprint before signing.");
     else if (!shaValid)
-        status(L"Certificate SHA-1 is invalid. Enter 40 hexadecimal characters.");
+        SetWindowTextW(g_signStatus, L"Certificate SHA-1 is invalid. Enter 40 hexadecimal characters.");
     else if (!timestampValid)
-        status(L"Timestamp URL is missing or invalid. Enter a valid http:// or https:// timestamp service URL.");
+        SetWindowTextW(g_signStatus, L"Timestamp URL is missing or invalid. Enter a valid http:// or https:// timestamp service URL.");
     else
-        status(L"Configuration format is valid. Certificate SHA-1 and timestamp URL are set. Refresh certificate status to check Windows-store availability.");
+        SetWindowTextW(g_signStatus, L"Configuration format is valid. Certificate SHA-1 and timestamp URL are set. Refresh certificate status to check Windows-store availability.");
 }
 
 static BOOL is_valid_http_url(const wchar_t* value)
@@ -2787,6 +3266,10 @@ static void process(BOOL verify_only)
     wchar_t cert[256], ts[512];
     GetWindowTextW(g_cert, cert, ARRAY_COUNT(cert));
     GetWindowTextW(g_ts, ts, ARRAY_COUNT(ts));
+    if (!verify_only && !select_auto_operation_certificate(cert, ARRAY_COUNT(cert))) {
+        status(L"Signing cancelled: select a certificate source to continue.");
+        return;
+    }
     if (is_valid_sha1_thumbprint(cert)) {
         wchar_t normalized[41];
         if (normalize_sha1(cert, normalized)) wcscpy_s(cert, ARRAY_COUNT(cert), normalized);
@@ -2836,9 +3319,6 @@ static void process(BOOL verify_only)
     append_result(report, reportCap, &used,
         verify_only ? L"VERIFICATION RESULTS\r\n\r\n" : L"SIGNING AND VERIFICATION RESULTS\r\n\r\n");
 
-    EnableWindow(GetDlgItem(g_hwnd, ID_SIGN), FALSE);
-    EnableWindow(GetDlgItem(g_hwnd, ID_VERIFY), FALSE);
-
     for (int i = 0; i < g_count; ++i)
     {
         /* Clear both buffers before processing each file. */
@@ -2876,7 +3356,7 @@ static void process(BOOL verify_only)
         else
         {
             if (is_powershell_script(g_files[i])) {
-                if (g_certificateSource == 2) {
+                if (g_certificateSource == 2 || g_autoOperationSource == 2) {
                     /* Certum's SimplySign instructions permit signing through
                        SignTool or JarSigner only. Do not use PowerShell's
                        Set-AuthenticodeSignature path in SimplySign mode. */
@@ -2915,7 +3395,7 @@ static void process(BOOL verify_only)
                 }
                 else if (sigState == FILE_SIG_OTHER_CERT) {
                     wcscpy_s(signOutput, ARRAY_COUNT(signOutput),
-                        L"Signing skipped: the file already has a signature from a different certificate.");
+                        L"Signing skipped: the file already has a signature from a different certificate. The existing signature was preserved and the file was not modified.");
                     signExit = ERROR_ALREADY_EXISTS;
                 }
                 else if (sigState == FILE_SIG_INDETERMINATE) {
@@ -3016,8 +3496,10 @@ static void process(BOOL verify_only)
         static wchar_t display[PATH_CAP + 32];
         swprintf_s(display, ARRAY_COUNT(display), L"%ls %ls",
             fileOK ? L"[SUCCESS]" : L"[FAILED]", g_files[i]);
-        SendMessageW(g_list, LB_DELETESTRING, i, 0);
-        SendMessageW(g_list, LB_INSERTSTRING, i, (LPARAM)display);
+        /* The main thread owns list-box updates. */
+        (void)display;
+        if (!PostMessageW(g_hwnd, WM_APP_FILE_RESULT, (WPARAM)i, 0))
+            SendMessageW(g_hwnd, WM_APP_FILE_RESULT, (WPARAM)i, 0);
 
         swprintf_s(line, ARRAY_COUNT(line), L"%ls %ls\r\n",
             fileOK ? L"[SUCCESS]" : L"[FAILED]", result_file_name(g_files[i]));
@@ -3173,11 +3655,51 @@ static void process(BOOL verify_only)
                 L"The failed files are identified in the results and technical log. Check their signatures before retrying.",
                 fileInUseCount);
         }
-        MessageBoxW(g_hwnd, notice, L"File is in use", MB_OK | MB_ICONWARNING);
+        status(notice);
     }
 
-    update_action_buttons();
-    show_results();
+    g_processProducedResults = TRUE;
+}
+
+static DWORD WINAPI process_worker(LPVOID parameter)
+{
+    BOOL verifyOnly = (BOOL)(INT_PTR)parameter;
+    process(verifyOnly);
+    /* Do not leave the UI permanently disabled if the message queue rejects a post. */
+    if (!PostMessageW(g_hwnd, WM_APP_PROCESS_DONE, 0, 0))
+        SendMessageW(g_hwnd, WM_APP_PROCESS_DONE, 0, 0);
+    return 0;
+}
+
+static void set_processing_controls(BOOL processing)
+{
+    const int ids[] = { ID_TOOL, ID_CERT, ID_TS, ID_LIST, ID_BROWSE, ID_ADD,
+        ID_REMOVE, ID_CLEAR, ID_SIGN, ID_VERIFY, ID_DEFAULTS, ID_CERTCHECK,
+        ID_CERT_SOURCE, ID_CERT_DETAILS };
+    for (size_t i = 0; i < ARRAY_COUNT(ids); ++i) {
+        HWND control = GetDlgItem(g_hwnd, ids[i]);
+        if (control) EnableWindow(control, !processing);
+    }
+    if (!processing) update_action_buttons();
+}
+
+static BOOL start_process_async(BOOL verifyOnly)
+{
+    if (InterlockedCompareExchange(&g_processRunning, 1, 0) != 0)
+        return FALSE;
+    g_processProducedResults = FALSE;
+    set_processing_controls(TRUE);
+    g_processThread = CreateThread(NULL, 0, process_worker,
+        (LPVOID)(INT_PTR)verifyOnly, 0, NULL);
+    if (!g_processThread) {
+        InterlockedExchange(&g_processRunning, 0);
+        set_processing_controls(FALSE);
+        MessageBoxW(g_hwnd, L"Could not start the background operation.",
+            L"Certum Code Signing Manager", MB_OK | MB_ICONERROR);
+        return FALSE;
+    }
+    status(L"Operation started. The application remains responsive while files are processed...");
+    return TRUE;
 }
 
 static HWND ctl(HWND p, const wchar_t* c, const wchar_t* t, DWORD st, int x, int y, int w, int h, int id) {
@@ -3193,8 +3715,9 @@ static void layout(HWND h) {
     const int labelTop = 18;
     const int buttonH = 30;
     const int buttonY = b - 92;
-    const int statusY = b - 50;
-    const int statusH = 38;
+    const int signStatusY = b - 58;
+    const int statusY = b - 30;
+    const int statusH = 18;
     const int buttonW = 90;
     const int folderButtonW = 100;
     const int buttonGap = 8;
@@ -3219,9 +3742,8 @@ static void layout(HWND h) {
     DEFER_MOVE(GetDlgItem(h, ID_CERT_DETAILS), 350, 122, 170, 26);
     /* Concise status summary; detailed provider data is shown on demand. */
     DEFER_MOVE(g_certSourceStatus, 150, 153, w - 170, 48);
-
-    DEFER_MOVE(g_list, margin, 210, w - 2 * margin,
-        buttonY - 220);
+    DEFER_MOVE(g_list, margin, 214, w - 2 * margin,
+        buttonY - 224);
 
     DEFER_MOVE(GetDlgItem(h, ID_ADD), margin, buttonY,
         buttonW, buttonH);
@@ -3240,7 +3762,8 @@ static void layout(HWND h) {
     DEFER_MOVE(GetDlgItem(h, ID_VERIFY),
         w - margin - actionW, buttonY, actionW, buttonH);
 
-    /* Status text is always below the buttons, never overlapping them. */
+    /* Persistent readiness explanation is separate from transient event status. */
+    DEFER_MOVE(g_signStatus, margin, signStatusY, w - 2 * margin, 22);
     DEFER_MOVE(g_status, margin, statusY, w - 2 * margin, statusH);
 
 #undef DEFER_MOVE
@@ -3385,9 +3908,76 @@ static void show_technical_details(HWND owner)
 
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
     switch (m) {
+    case WM_APP_STATUS_TEXT:
+    {
+        wchar_t* text = (wchar_t*)lp;
+        if (text) {
+            if (g_status) SetWindowTextW(g_status, text);
+            HeapFree(GetProcessHeap(), 0, text);
+        }
+        return 0;
+    }
+    case WM_APP_FILE_RESULT:
+    {
+        int index = (int)wp;
+        if (g_list && index >= 0 && index < g_count) {
+            /* PATH_CAP-sized stack buffers inside wndproc caused C6262.
+               Allocate the display string on the process heap instead. */
+            const size_t displayChars = (size_t)PATH_CAP + 32;
+            wchar_t* display = (wchar_t*)HeapAlloc(
+                GetProcessHeap(), HEAP_ZERO_MEMORY,
+                displayChars * sizeof(wchar_t));
+            if (display) {
+                HRESULT formatResult = StringCchPrintfW(display, displayChars,
+                    L"%ls %ls",
+                    g_fileResult[index] == 1 ? L"[SUCCESS]" : L"[FAILED]",
+                    g_files[index]);
+                if (SUCCEEDED(formatResult)) {
+                    SendMessageW(g_list, LB_DELETESTRING, index, 0);
+                    SendMessageW(g_list, LB_INSERTSTRING, index, (LPARAM)display);
+                }
+                HeapFree(GetProcessHeap(), 0, display);
+            }
+        }
+        return 0;
+    }
+    case WM_APP_PROCESS_DONE:
+        if (g_processThread) {
+            CloseHandle(g_processThread);
+            g_processThread = NULL;
+        }
+        InterlockedExchange(&g_processRunning, 0);
+        set_processing_controls(FALSE);
+        if (g_processProducedResults) show_results();
+        return 0;
+    case WM_TIMER:
+        if (wp == TIMER_SIMPLYSIGN_STATUS && g_certificateSource == 2) {
+            refresh_simplysign_main_status();
+            return 0;
+        }
+        break;
+    case WM_DEVICECHANGE:
+        /* Keep the main-window provider status current when a smart-card
+           reader/card or a virtual smart-card device is connected or removed.
+           Do not alter the user's manual/Auto Detect selection. */
+        if (g_cert && g_certSourceStatus && g_certificateSource != 0)
+            refresh_certificate_source_status();
+        return 0;
+    case WM_CLOSE:
+        if (InterlockedCompareExchange(&g_processRunning, 0, 0) != 0) {
+            MessageBoxW(h,
+                L"An operation is still running. Wait for it to finish before closing the application.",
+                L"Operation in progress", MB_OK | MB_ICONINFORMATION);
+            return 0;
+        }
+        break;
     case WM_DROPFILES:
     {
         HDROP drop = (HDROP)wp;
+        if (InterlockedCompareExchange(&g_processRunning, 0, 0) != 0) {
+            DragFinish(drop);
+            return 0;
+        }
         UINT dropped = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
         FILE_ADD_COUNTS counts = { 0 };
         for (UINT i = 0; i < dropped; ++i) {
@@ -3471,7 +4061,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         SendMessageW(g_certSource, CB_SETCURSEL, (WPARAM)g_certificateSource, 0);
         ctl(h, L"BUTTON", L"Technical details...", BS_PUSHBUTTON, 0, 122, 170, 26, ID_CERT_DETAILS);
         g_certSourceStatus = ctl(h, L"STATIC", L"Certificate status has not been refreshed.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 150, 153, 800, 48, ID_CERT_SOURCE_STATUS);
-        g_list = ctl(h, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 20, 210, 900, 380, ID_LIST);
+        g_list = ctl(h, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 20, 214, 900, 376, ID_LIST);
         ctl(h, L"BUTTON", L"Add files...", BS_PUSHBUTTON, 20, 0, 90, 30, ID_ADD);
         ctl(h, L"BUTTON", L"Add folder...", BS_PUSHBUTTON, 118, 0, 100, 30, ID_ADD_FOLDER);
         ctl(h, L"BUTTON", L"Remove", BS_PUSHBUTTON, 226, 0, 90, 30, ID_REMOVE);
@@ -3479,7 +4069,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         ctl(h, L"BUTTON", L"Defaults", BS_PUSHBUTTON, 422, 0, 90, 30, ID_DEFAULTS);
         ctl(h, L"BUTTON", L"Sign + Verify", BS_DEFPUSHBUTTON | WS_DISABLED, 0, 0, 105, 30, ID_SIGN);
         ctl(h, L"BUTTON", L"Verify only", BS_PUSHBUTTON, 0, 0, 110, 30, ID_VERIFY);
-        g_status = ctl(h, L"STATIC", L"Ready. Select the expected provider, review technical details if needed, then sign and verify.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 20, 0, 900, 38, ID_STATUS);
+        g_signStatus = ctl(h, L"STATIC", L"Signing unavailable: configure SignTool, certificate SHA-1 and timestamp URL.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 20, 0, 900, 22, 119);
+        g_status = ctl(h, L"STATIC", L"Ready.", SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, 20, 0, 900, 18, ID_STATUS);
         {
             HMENU menu = CreateMenu();
             HMENU help = CreatePopupMenu();
@@ -3511,6 +4102,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (wp != SIZE_MINIMIZED) layout(h);
         return 0;
     case WM_COMMAND:
+        if (InterlockedCompareExchange(&g_processRunning, 0, 0) != 0)
+            return 0;
         if (HIWORD(wp) == EN_CHANGE &&
             (LOWORD(wp) == ID_TOOL || LOWORD(wp) == ID_CERT || LOWORD(wp) == ID_TS))
         {
@@ -3527,6 +4120,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 save_settings();
                 update_configuration_status();
                 refresh_certificate_source_status();
+                if (g_certificateSource == 2)
+                    SetTimer(h, TIMER_SIMPLYSIGN_STATUS, SIMPLYSIGN_STATUS_INTERVAL_MS, NULL);
+                else
+                    KillTimer(h, TIMER_SIMPLYSIGN_STATUS);
             }
             return 0;
         }
@@ -3538,25 +4135,51 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         switch (LOWORD(wp)) {
         case ID_BROWSE: {
-            static wchar_t p[PATH_CAP] = L"";
-            OPENFILENAMEW o = { 0 }; o.lStructSize = sizeof(o); o.hwndOwner = h;
-            o.lpstrFilter = L"SignTool (signtool.exe)\0signtool.exe\0";
-            o.lpstrFile = p; o.nMaxFile = PATH_CAP;
-            o.lpstrInitialDir = g_lastFolder[0] ? g_lastFolder : NULL;
-            o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-            if (GetOpenFileNameW(&o)) {
-                const wchar_t* base = wcsrchr(p, L'\\');
-                base = base ? base + 1 : p;
-                DWORD attrs = GetFileAttributesW(p);
-                if (_wcsicmp(base, L"signtool.exe") != 0 || attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
-                    MessageBoxW(h, L"Select an existing file named signtool.exe.", L"Invalid SignTool selection", MB_OK | MB_ICONWARNING);
+            static wchar_t selected[PATH_CAP];
+            wchar_t* currentTool = (wchar_t*)HeapAlloc(GetProcessHeap(),
+                HEAP_ZERO_MEMORY, (size_t)PATH_CAP * sizeof(wchar_t));
+            DWORD dialogError = 0;
+            BOOL selectedOk = FALSE;
+
+            if (!currentTool) {
+                MessageBoxW(h, L"Not enough memory to open the SignTool file picker.",
+                    L"Browse failed", MB_OK | MB_ICONERROR);
+                return 0;
+            }
+            if (g_tool && IsWindow(g_tool))
+                GetWindowTextW(g_tool, currentTool, PATH_CAP);
+
+            selectedOk = browse_for_signtool(h, currentTool, selected,
+                PATH_CAP, &dialogError);
+            HeapFree(GetProcessHeap(), 0, currentTool);
+            if (selectedOk) {
+                /* A renamed Microsoft-signed executable is not necessarily SignTool.
+                   Require both a trusted Microsoft Authenticode signature and the
+                   version resource OriginalFilename=signtool.exe. */
+                if (!path_is_signtool(selected)) {
+                    MessageBoxW(h,
+                        L"The selected file is not a verified Microsoft SignTool.\n\n"
+                        L"The file must have a valid Microsoft Authenticode signature "
+                        L"and OriginalFilename must be signtool.exe.",
+                        L"Invalid SignTool", MB_OK | MB_ICONWARNING);
                 }
-                else {
-                    SetWindowTextW(g_tool, p);
+                else if (g_tool && IsWindow(g_tool)) {
+                    SetWindowTextW(g_tool, selected);
                     g_manualToolPath = TRUE;
-                    if (!save_settings()) status(L"SignTool path changed, but could not be saved to settings.");
+                    if (!save_settings())
+                        status(L"SignTool path changed, but could not be saved to settings.");
                     else update_configuration_status();
                 }
+                else {
+                    status(L"SignTool path was selected, but the SignTool input control is unavailable.");
+                }
+            }
+            else if (dialogError != 0) {
+                wchar_t message[256];
+                StringCchPrintfW(message, ARRAY_COUNT(message),
+                    L"The SignTool file picker could not be opened (common dialog error %lu).",
+                    (unsigned long)dialogError);
+                MessageBoxW(h, message, L"Browse failed", MB_OK | MB_ICONERROR);
             }
             return 0;
         }
@@ -3600,12 +4223,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         case ID_SIGN:
             update_configuration_status();
             if (!IsWindowEnabled(GetDlgItem(h, ID_SIGN))) return 0;
-            process(FALSE);
+            start_process_async(FALSE);
             return 0;
         case ID_VERIFY:
             update_configuration_status();
             if (!IsWindowEnabled(GetDlgItem(h, ID_VERIFY))) return 0;
-            process(TRUE);
+            start_process_async(TRUE);
             return 0;
         }break;
     case WM_DESTROY:
@@ -3696,6 +4319,8 @@ int WINAPI wWinMain(
        action buttons now that the main window handle is valid. */
     update_configuration_status();
     refresh_certificate_source_status();
+    if (g_certificateSource == 2)
+        SetTimer(g_hwnd, TIMER_SIMPLYSIGN_STATUS, SIMPLYSIGN_STATUS_INTERVAL_MS, NULL);
 
     restore_window_placement(g_hwnd);
 

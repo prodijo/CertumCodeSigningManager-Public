@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.6-dev (Auto Detect virtual-card diagnostics)
+
+- Improved Auto Detect diagnostics for the ambiguous case where the selected certificate is bound to Microsoft's generic Smart Card Key Storage Provider, SimplySign Desktop and its KSP are present, and Windows reports no physical smart-card reader.
+- The status now identifies this only as a possible SimplySign virtual smart-card case and advises the user to sign in and retry.
+- No automatic CSP/KSP switching was added: the certificate's Windows provider association remains authoritative, avoiding accidental routing of a physical-card certificate to SimplySign.
+- No changes to SignTool arguments, private-key handling, or physical-card/SimplySign signing flows.
+- Windows rebuild and runtime tests are required.
+
 ## 1.1.6-dev (settings and message refinement)
 
 - Store separate certificate SHA-1 fingerprints for Physical Card and SimplySign Cloud modes.
