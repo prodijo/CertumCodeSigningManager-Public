@@ -819,6 +819,66 @@ static BOOL parse_sha1(const wchar_t* input, BYTE hash[20])
     return TRUE;
 }
 
+/* Stop signing before invoking SignTool when the selected certificate is
+   outside its validity period. Timestamping does not make an expired
+   certificate eligible for a new signing operation. */
+static BOOL validate_signing_certificate_time(const wchar_t* thumbprint)
+{
+    BYTE hash[20];
+    if (!parse_sha1(thumbprint, hash)) {
+        MessageBoxW(g_hwnd,
+            L"The signing certificate SHA-1 thumbprint is invalid. No signing was started.",
+            L"Certificate validity check", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
+    HCERTSTORE store = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0,
+        CERT_SYSTEM_STORE_CURRENT_USER | CERT_STORE_OPEN_EXISTING_FLAG |
+        CERT_STORE_READONLY_FLAG, L"MY");
+    if (!store) {
+        MessageBoxW(g_hwnd,
+            L"The current-user Personal certificate store could not be opened. Signing was stopped.",
+            L"Certificate validity check", MB_OK | MB_ICONERROR);
+        return FALSE;
+    }
+
+    CRYPT_HASH_BLOB blob;
+    blob.cbData = sizeof(hash);
+    blob.pbData = hash;
+    PCCERT_CONTEXT cert = CertFindCertificateInStore(store,
+        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
+        CERT_FIND_SHA1_HASH, &blob, NULL);
+    CertCloseStore(store, 0);
+
+    if (!cert) {
+        MessageBoxW(g_hwnd,
+            L"The configured signing certificate was not found in Current User\\Personal (MY).\r\n\r\n"
+            L"Refresh the certificate status and check the SHA-1 thumbprint. No signing was started.",
+            L"Certificate validity check", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
+    LONG timeState = CertVerifyTimeValidity(NULL, cert->pCertInfo);
+    CertFreeCertificateContext(cert);
+
+    if (timeState < 0) {
+        MessageBoxW(g_hwnd,
+            L"The selected signing certificate is not yet valid.\r\n\r\n"
+            L"Signing was stopped. Check the certificate's Not Before date and the system clock.",
+            L"Certificate not yet valid", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+    if (timeState > 0) {
+        MessageBoxW(g_hwnd,
+            L"The selected signing certificate has expired.\r\n\r\n"
+            L"Signing was stopped before SignTool was started. A timestamp does not allow an expired certificate to create a new signature.",
+            L"Certificate expired", MB_OK | MB_ICONWARNING);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static void check_certificate(void)
 {
     wchar_t thumbprint[128];
@@ -3323,6 +3383,10 @@ static void process(BOOL verify_only)
         MessageBoxW(g_hwnd, L"Enter a valid timestamp URL beginning with http:// or https://.",
             L"Invalid timestamp URL", MB_OK | MB_ICONWARNING);
         SetFocus(g_ts);
+        return;
+    }
+    if (!verify_only && !validate_signing_certificate_time(cert)) {
+        status(L"Signing stopped: the selected certificate is outside its validity period or unavailable.");
         return;
     }
     if (!verify_only && !confirm_expected_certificate_provider(cert)) {

@@ -97,3 +97,10 @@ The following validation remains outstanding unless separately completed. The la
 - Written confirmation from Certum that a third-party application may launch the official SignTool for the described workflow; technical success does not establish policy approval.
 
 The DLL and EXE tests validate signing through the tested Windows environment. They do not replace the application rebuild and remaining regression checks. This environment did not run MSVC, SignTool, a physical smart card, or SimplySign Desktop.
+
+### Signing certificate validity pre-check
+
+- Configure a certificate whose `NotAfter` date is in the past. Start a signing operation and confirm that the application displays **Certificate expired**, does not launch SignTool or the PowerShell signing path, and records the stopped operation in the status area.
+- Configure a certificate whose `NotBefore` date is in the future. Confirm that signing is stopped with **Certificate not yet valid**.
+- Configure a currently valid certificate and confirm that the existing signing workflow continues normally.
+- Confirm that Verify-only operations are not blocked by this signing-certificate pre-check.

@@ -64,10 +64,11 @@ For supported binary formats, the application invokes the installed Microsoft Si
 
 1. Confirm the selected provider and certificate thumbprint.
 2. Confirm that the intended files are listed.
-3. Start the signing operation.
-4. Complete any Windows certificate-provider prompt, smart-card PIN prompt, or SimplySign verification required by the provider.
-5. Wait for the operation and post-sign verification to finish.
-6. Review each file's result. A successful signing result should include successful signature verification and the expected signer identity where supported.
+3. Start the signing operation. Before signing begins, the application checks that the selected certificate is currently within its validity period.
+4. If the certificate is expired or not yet valid, signing is stopped before SignTool or the PowerShell signing path is launched. Select a currently valid certificate; timestamping does not permit a new signature to be created with an expired certificate.
+5. Complete any Windows certificate-provider prompt, smart-card PIN prompt, or SimplySign verification required by the provider.
+6. Wait for the operation and post-sign verification to finish.
+7. Review each file's result. A successful signing result should include successful signature verification and the expected signer identity where supported.
 
 If Windows reports that a file is in use, close the application that is using it or wait for the build/update/security scan to finish. Retry only after checking the file's current signature state. File-lock detection is best-effort and may not recognize every localized or provider-specific error.
 
