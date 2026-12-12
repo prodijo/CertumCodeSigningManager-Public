@@ -35,7 +35,7 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Repeat with a disposable DLL and a second independent EXE.
 - Repeat after the SimplySign session expires; confirm the user receives a useful provider/session error and can sign in again.
 - Do not use PKCS#11 or PowerShell Set-AuthenticodeSignature for SimplySign signing.
-- Certum's written permission for a third-party application to launch SignTool remains unconfirmed; see the policy note in README.
+- Certum has confirmed that it does not restrict customers' use of Code Signing certificates in their own environments and recommends SignTool or JarSigner. Its response does not explicitly address launching SignTool from a third-party application after a user-initiated action; see the policy note in README.
 
 ## 4. Auto Detect
 
@@ -72,6 +72,13 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Confirm a normal unlocked test executable still signs and verifies successfully.
 - Repeat on a non-English Windows installation if available; file-in-use classification is best-effort and may depend on SignTool/provider output.
 
+## 6A. Compact-window status layout
+
+- Resize the main window down to its minimum permitted size; confirm both status rows remain visible below the action buttons.
+- Trigger a short configuration-status message and a longer operation-status message; confirm text is not clipped and wraps within the available width.
+- Resize the window wider and taller again; confirm the file list and action buttons retain their correct positions and remain usable.
+- Repeat at the Windows display scaling settings used on the target machine. Record any clipping or overlap; do not assume DPI behavior is validated until tested on Windows.
+
 ## 7. Build and static checks
 
 - Open `CertumCodeSigningManager.sln` in the intended Visual Studio version.
@@ -94,7 +101,7 @@ The following validation remains outstanding unless separately completed. The la
 - Rebuild of the Certum Code Signing Manager application itself in both Debug x64 and Release x64 using this exact source package.
 - Windows runtime test of the file-in-use notification.
 - SimplySign session-expiry behavior and the remaining negative/preflight tests listed above.
-- Written confirmation from Certum that a third-party application may launch the official SignTool for the described workflow; technical success does not establish policy approval.
+- If needed, obtain a separate clarification from Certum on whether launching the official SignTool from this third-party application after an explicit user action is covered by its recommended manual-signing procedure. The existing written response confirms no general restriction on use in customer environments but does not expressly answer this implementation detail.
 
 The DLL and EXE tests validate signing through the tested Windows environment. They do not replace the application rebuild and remaining regression checks. This environment did not run MSVC, SignTool, a physical smart card, or SimplySign Desktop.
 

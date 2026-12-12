@@ -1,14 +1,17 @@
 # Changelog
 
-## 1.1.6 (release candidate – provider status and Auto Detect refinement)
+## 1.1.6 (release candidate – signing validation and UI refinement)
 
+- Added a pre-sign certificate validity check. Signing is stopped when the selected certificate is expired or not yet valid; Verify-only operations remain available.
+- Distinguished valid Authenticode signatures from configured-certificate identity matching: `[SUCCESS]`, `[VALID - OTHER SIGNER]`, `[VALID - IDENTITY UNVERIFIED]`, and `[FAILED]` have separate meanings and display colors.
+- Valid signatures from a different signer are counted as successful verification, not as signature failures.
+- Reserved two wrapped status rows below the action buttons and set a minimum main-window client size so status messages remain visible in a compact window.
 - Added an operation-local choice dialog when Auto Detect finds two configured certificates from distinct provider sources and cannot determine the intended source reliably. The saved Auto Detect preference is not changed by this prompt.
 - Kept the Auto Detect main-window status general to avoid stale device/provider predictions.
 - Added manual Physical Card readiness messaging based on reader/card detection.
 - Added SimplySign Desktop process-presence polling for the manual SimplySign status hint; process detection does not prove sign-in or cloud-key availability.
 - Replaced TaskDialog-based certificate selection with a native Win32 window to avoid the TaskDialog/Common Controls activation-context dependency.
 - Configured static C runtime linkage for Debug and Release builds.
-- Added a standalone user guide and expanded GitHub documentation audit.
 - Windows rebuild and runtime validation of this exact release-candidate source package remain required.
 
 ## 1.1.6-dev (Auto Detect virtual-card diagnostics)
@@ -32,7 +35,7 @@
 - Added a user-facing warning when SignTool output indicates that a file is in use or locked by another process.
 - The warning identifies the first affected file (or reports the affected-file count), explains what to close/wait for, and directs users to check the file signature before retrying.
 - Added best-effort detection for common Windows sharing/lock violation messages and HRESULTs; localized/provider-specific errors may not be recognized.
-- Updated README version and documented the SignTool launch workflow, SimplySign policy clarification status, and known limitations.
+- Updated documentation to reflect Certum's written response: use of Code Signing certificates in customer environments is not restricted, while support for configuring such environments is not provided. The response does not explicitly address a third-party application launching SignTool after a user action.
 - No pre-emptive file-lock probe was added, avoiding false positives from temporary readers such as antivirus scanners.
 - Windows rebuild and runtime validation are required.
 

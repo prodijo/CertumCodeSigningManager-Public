@@ -24,6 +24,8 @@ A native Windows desktop application for Authenticode signing and signature veri
 - Inspect certificate, smart-card reader, card-presence, and SimplySign component diagnostics.
 - Refresh technical diagnostics while the details window is open.
 - Verify signatures after signing and check the signer thumbprint where supported.
+- Check certificate validity before signing; expired and not-yet-valid certificates are rejected before the signing tool is launched.
+- Distinguish a valid signature from a match with the configured certificate.
 - Handle Unicode file names and paths.
 - Show a direct user warning when SignTool reports that a file is locked or in use by another process.
 
@@ -35,7 +37,7 @@ A certificate being present in the Windows certificate store does not by itself 
 
 For supported binary formats, the application launches the installed Microsoft SignTool after the user initiates the operation. Windows uses the CSP/KSP associated with the selected certificate. The application does not automate SimplySign OTP authentication or access authentication secrets. The SimplySign provider selector is a validation/preference check; it does not convert or migrate certificates between providers.
 
-**Certum policy note:** successful technical operation does not establish that Certum permits a third-party application to launch SignTool. The maintainer is seeking explicit written clarification for this workflow. Users must confirm that their intended use complies with the current Certum terms and instructions before using the integrated SimplySign signing action.
+**Certum policy note:** Certum has confirmed in writing that it does not restrict customers' use of Code Signing certificates in their own environments. Certum does not provide support for configuring such environments and recommends signing with SignTool or JarSigner according to its instructions. Certum's response does not explicitly address whether launching Microsoft SignTool from a third-party application after a user-initiated action is covered by its recommended manual-signing procedure. Technical success alone is not confirmation of policy approval. Users should follow Certum's current instructions and terms.
 
 ## PowerShell script signing
 

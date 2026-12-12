@@ -112,9 +112,9 @@ The application writes technical and per-file result logs. Before sharing logs p
 
 ## 10. Certum workflow and policy
 
-Certum's published SimplySign instructions describe manual signing with tools such as SignTool or JarSigner and require the user to authenticate in SimplySign Desktop. This application launches the installed SignTool following an explicit user action; it does not automate SimplySign authentication. The maintainer has documented that written clarification from Certum about this third-party application workflow remains outstanding. Technical success alone is not confirmation of policy approval.
+Certum has confirmed in writing that it does not restrict customers' use of Code Signing certificates in their own environments. Certum does not provide support for configuring such environments and recommends signing with SignTool or JarSigner according to its instructions.
 
-Always check Certum's current instructions and terms before using this application with a production certificate. Do not use the application to bypass provider authentication or certificate controls.
+This application launches the installed Microsoft SignTool following an explicit user action and does not automate SimplySign authentication. Certum's written response does not explicitly address whether this third-party application launch method is covered by its recommended manual-signing procedure. Technical success alone is not confirmation of policy approval. Always check Certum's current instructions and terms before using this application with a production certificate. Do not use the application to bypass provider authentication or certificate controls.
 
 ## 11. Safe operating practices
 
