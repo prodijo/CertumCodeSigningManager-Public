@@ -65,3 +65,8 @@ ipch/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Local-only files
+/CertumCodeSigningManager.rc
+/images/.gitkeep
+/images/certum-code-signing-manager.png
