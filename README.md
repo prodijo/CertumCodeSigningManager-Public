@@ -1,5 +1,11 @@
 # Certum Code Signing Manager
 
+<p align="center">
+  <img src="images/certum-code-signing-manager.png"
+       alt="Certum Code Signing Manager"
+       width="850">
+</p>
+
 A native Windows desktop application for Authenticode signing and signature verification using code-signing certificates available to the current Windows user.
 
 **Version:** 1.1.6  
