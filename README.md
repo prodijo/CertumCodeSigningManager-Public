@@ -2,8 +2,8 @@
 
 A native Windows desktop application for Authenticode signing and signature verification using code-signing certificates available to the current Windows user.
 
-**Version:** 1.1.3-dev  
-**Status:** Development version; validate on the target Windows environment before production use.
+**Version:** 1.1.6  
+
 
 ## Features
 
