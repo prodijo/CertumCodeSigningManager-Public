@@ -1,6 +1,6 @@
 # Documentation and GitHub Readiness Audit
 
-**Reviewed source package:** `CertumCodeSigningManager-1.1.6-dev-SimplySign-Live-Status-Polling.zip`  
+**Reviewed source package:** `CertumCodeSigningManager-1.1.6-dev-English-Only-Documentation.zip`  
 **Review date:** 2026-12-12  
 **Scope:** repository files, user-facing documentation, project configuration, source comments, and public-repository hygiene. This is a source/documentation review, not a Windows build, penetration test, or certification of signing behavior.
 
@@ -8,7 +8,7 @@
 
 The repository already contains a useful README, changelog, testing plan, security policy, and MIT license. A separate `USER_GUIDE.md` is appropriate and has been added. The README should remain a concise project overview; the user guide should explain operational workflows.
 
-The source has comments around important security and provider decisions, but comment language and coverage are inconsistent. Several comments are Finnish while the public-facing source and documentation are predominantly English. The comments are generally useful in sensitive areas (provider detection, key access, thread ownership, diagnostics, and signing flow), but a full code-comment translation/refactoring should be a separate reviewed code change, not mixed into a documentation-only update.
+The source contains explanatory comments around provider decisions, key access, thread ownership, diagnostics, and signing flow. The December 12 language cleanup translated the Finnish comments identified in the prior review. This language pass did not change executable C statements or signing behavior.
 
 ## Findings and recommended actions
 
@@ -23,7 +23,7 @@ The source has comments around important security and provider decisions, but co
 
 5. **Update CHANGELOG.md.** It currently describes earlier Auto Detect virtual-card diagnostics as the latest change, while the current source also includes operation-local certificate choice, manual-provider status reporting, SimplySign process polling, and the native Win32 selection dialog. Add an accurate current entry and clearly label older entries as historical.
 6. **Update TESTING.md.** Its status section is dated 2026-12-09 and predates the latest Auto Detect selection prompt and live status updates. Add explicit tests for manual Physical Card removal/insertion, SimplySign Desktop start/exit/logout, polling refresh, ambiguous Auto Detect choice/cancel, and ensuring the saved Auto Detect preference is unchanged.
-7. **Source comment language.** Translate remaining Finnish comments to concise English for consistency in a public English-language repository. Preserve technical meaning; do not mechanically translate comments that may have become stale.
+7. **Source comment language.** The identified Finnish source comments have been translated into English. Recheck comments when making future source changes; this does not establish that every comment is technically current.
 8. **Document dependencies accurately.** The project uses the `v145` toolset and static CRT settings (`MultiThreaded` Release, `MultiThreadedDebug` Debug). README now identifies the toolset requirement. Confirm the intended Visual Studio release/toolset availability on a clean build machine.
 9. **Add a release packaging procedure.** Document how to build, sign, verify, and package the EXE, and how to verify that the package contains no PDBs, logs, user settings, or credentials.
 
@@ -38,7 +38,7 @@ The source has comments around important security and provider decisions, but co
 
 ## Source-comment review
 
-The inspected `main.c` includes useful explanatory comments in these areas:
+The inspected `main.c` includes explanatory comments in these areas:
 
 - certificate-source preference vs. effective operation source;
 - settings migration and non-secret registry storage;
@@ -49,18 +49,17 @@ The inspected `main.c` includes useful explanatory comments in these areas:
 - file-in-use classification and safe reporting;
 - signing/verification flow and PowerShell-specific behavior.
 
-Remaining Finnish comments were found around certificate/private-key lookup, SimplySign component checks, smart-card reader checks, and related helper logic. Some comments are multi-line and explain important behavior. Translate these for repository consistency, but first compare each comment to the current implementation to avoid preserving stale assumptions.
+The identified Finnish comments around certificate/private-key lookup, SimplySign component checks, smart-card reader checks, and related helpers were translated in the December 12 language cleanup. The translation was limited to comments; executable statements were not intentionally changed.
 
 No literal `TODO`, `FIXME`, `HACK`, or `XXX` markers were found in the inspected `main.c` excerpt/search.
 
 ## Repository inventory notes
 
-The supplied ZIP contained 20 entries, including:
+The reviewed ZIP contains the source, Visual Studio project and solution, resource script, icon, documentation, and application screenshot. The current reviewed package inventory does not include the previously observed generated `.aps` or user-specific `.vcxproj.user` files.
 
 - `main.c`, Visual Studio solution/project, resource files, and icon;
 - `README.md`, `CHANGELOG.md`, `TESTING.md`, `SECURITY.md`, and `LICENSE`;
 - a large application screenshot under `images/`;
-- generated `CertumCodeSigningManager1.aps` and user-specific `CertumCodeSigningManager.vcxproj.user` files;
 - an empty `CertumCodeSigningManager.rc` file.
 
 The `.gitignore` already excludes `*.aps` and `*.user`, build output, logs, and common certificate/private-key formats. That is good baseline hygiene, but ignore rules do not replace a pre-push review of staged files.
@@ -76,8 +75,13 @@ The `.gitignore` already excludes `*.aps` and `*.user`, build output, logs, and 
 See `TESTING.md` for the required Windows validation before tagging a public release.
 
 
-## English-language cleanup (December 12, 2026)
+## English-language cleanup and release version update (December 12, 2026)
 
-The Finnish-language comments identified in `main.c` during the previous review have been translated into English. The change is limited to comments; executable C statements and signing behavior were not modified. The Markdown documentation, project metadata, resource script, and repository configuration files were also scanned for Finnish-language text. No additional Finnish-language documentation entries were identified by the text scan.
+The Finnish-language comments identified in `main.c` during the previous review have been translated into English. The change is limited to comments; executable C statements and signing behavior were not modified. The Markdown documentation and repository text files were scanned for Finnish-language text. The application version is now set to `1.1.6` in the source, README, and user guide. The Windows resource script uses numeric `FILEVERSION` and `PRODUCTVERSION` values of `1,1,6,0`, with matching string values `1.1.6.0`.
 
 This is a language consistency pass, not a proof of technical correctness or a complete security audit.
+
+
+## Release-candidate version consistency
+
+The application display version is `1.1.6`. The Windows resource script reports numeric file and product versions `1.1.6.0`. Historical changelog entries retain their original `-dev` labels; these identify earlier development milestones and are not the current application version. This package remains a release candidate until the Windows build and runtime checklist has been completed.

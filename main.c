@@ -63,7 +63,8 @@
 #define MAX_FILES 256
 #define PATH_CAP 32768
 #define LOG_MAX_BYTES (5ULL * 1024ULL * 1024ULL)
-#define LOG_RETENTION_DAYS 365
+#define LOG_RETENTION_DAYS 90
+#define LOG_ARCHIVE_MAX_BYTES (100ULL * 1024ULL * 1024ULL)
 #define SIGNTOOL_TIMEOUT_MS (5UL * 60UL * 1000UL)
 #define WM_APP_PROCESS_DONE (WM_APP + 41)
 #define WM_APP_STATUS_TEXT (WM_APP + 42)
@@ -76,11 +77,11 @@ static HWND g_certSource, g_certSourceStatus, g_certSourceLabel;
 static wchar_t g_certSourceDetails[2048] = L"Diagnostics have not been refreshed.";
 static wchar_t g_files[MAX_FILES][PATH_CAP];
 static int g_count;
-static int g_fileResult[MAX_FILES]; /* 0=pending, 1=success, -1=failed */
+static int g_fileResult[MAX_FILES]; /* 0=pending, 1=matching configured signer, 2=valid other signer, 3=valid identity unverified, -1=failed */
 static const wchar_t* DEFAULT_TOOL_PATH = L"";
 static const wchar_t* CERT_SHA1 = L"";
 static const wchar_t* TS_URL = L"http://timestamp.digicert.com";
-static const wchar_t* APP_VERSION = L"1.1.6-dev";
+static const wchar_t* APP_VERSION = L"1.1.6";
 /* Certificate-source preference selects the expected Windows certificate
    provider for pre-sign validation. SignTool uses the CSP/KSP bound to the
    SHA-1-selected certificate; this setting does not migrate or replace it.
@@ -1139,6 +1140,39 @@ static BOOL maintain_log_archive(void)
         }
     } while (FindNextFileW(find, &fd));
     FindClose(find);
+
+    /* Enforce a total archive-size limit by deleting the oldest archives first. */
+    for (;;) {
+        ULONGLONG totalBytes = 0;
+        FILETIME oldestTime = { MAXDWORD, MAXDWORD };
+        wchar_t oldestName[MAX_PATH] = L"";
+        find = FindFirstFileW(pattern, &fd);
+        if (find == INVALID_HANDLE_VALUE)
+            return GetLastError() == ERROR_FILE_NOT_FOUND;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (_wcsnicmp(fd.cFileName, L"CertumReleaseLog_", 17) != 0 &&
+                _wcsnicmp(fd.cFileName, L"CertumTechnicalLog_", 19) != 0) continue;
+            ULARGE_INTEGER fileSize;
+            fileSize.HighPart = fd.nFileSizeHigh;
+            fileSize.LowPart = fd.nFileSizeLow;
+            if ((~(ULONGLONG)0) - totalBytes < fileSize.QuadPart)
+                totalBytes = ~(ULONGLONG)0;
+            else
+                totalBytes += fileSize.QuadPart;
+            if (CompareFileTime(&fd.ftLastWriteTime, &oldestTime) < 0) {
+                oldestTime = fd.ftLastWriteTime;
+                StringCchCopyW(oldestName, ARRAY_COUNT(oldestName), fd.cFileName);
+            }
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+        if (totalBytes <= LOG_ARCHIVE_MAX_BYTES) break;
+        if (!oldestName[0]) break;
+        static wchar_t oldestPath[PATH_CAP];
+        if (swprintf_s(oldestPath, ARRAY_COUNT(oldestPath), L"%ls\\%ls", archiveDir, oldestName) < 0 ||
+            !DeleteFileW(oldestPath))
+            return FALSE;
+    }
     return TRUE;
 }
 
@@ -2253,6 +2287,7 @@ static void log_signing_preflight(const wchar_t* thumbprint,
         ARRAY_COUNT(provider), &keyAvailable, &keyStatus, &isCng);
     const wchar_t* source = g_certificateSource == 2 ? L"SimplySign Cloud" :
         (g_certificateSource == 1 ? L"Physical Card" : L"Auto Detect");
+    if (!maintain_log_archive()) return;
     if (!build_log_file_path(L"CertumTechnicalLog.txt", path, ARRAY_COUNT(path)))
         return;
     FILE* f = NULL;
@@ -2712,6 +2747,8 @@ static void apply_result_colors(HWND edit)
        can drift and color only part of a status token.
     */
     apply_token_color(edit, L"[SUCCESS]", RGB(0, 128, 0));
+    apply_token_color(edit, L"[VALID - OTHER SIGNER]", RGB(0, 128, 0));
+    apply_token_color(edit, L"[VALID - IDENTITY UNVERIFIED]", RGB(192, 96, 0));
     apply_token_color(edit, L"[FAILED]", RGB(190, 0, 0));
 
     CHARRANGE caret = { 0, 0 };
@@ -3460,7 +3497,10 @@ static void process(BOOL verify_only)
         }
 
         BOOL fileOK = verify_only ? verifyOK : (signOK && verifyOK);
-        g_fileResult[i] = fileOK ? 1 : -1;
+        BOOL otherSigner = fileOK && certificateCompared && !certificateMatches;
+        BOOL identityUnverified = fileOK && !certificateCompared;
+        g_fileResult[i] = !fileOK ? -1 :
+            (otherSigner ? 2 : (identityUnverified ? 3 : 1));
         if (fileOK) ++successCount; else ++failedCount;
 
         if (!verify_only)
@@ -3502,7 +3542,10 @@ static void process(BOOL verify_only)
             SendMessageW(g_hwnd, WM_APP_FILE_RESULT, (WPARAM)i, 0);
 
         swprintf_s(line, ARRAY_COUNT(line), L"%ls %ls\r\n",
-            fileOK ? L"[SUCCESS]" : L"[FAILED]", result_file_name(g_files[i]));
+            !fileOK ? L"[FAILED]" :
+            (otherSigner ? L"[VALID - OTHER SIGNER]" :
+                (identityUnverified ? L"[VALID - IDENTITY UNVERIFIED]" : L"[SUCCESS]")),
+            result_file_name(g_files[i]));
         append_result(report, reportCap, &used, line);
 
         if (!verify_only)
@@ -3928,10 +3971,13 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 GetProcessHeap(), HEAP_ZERO_MEMORY,
                 displayChars * sizeof(wchar_t));
             if (display) {
+                const wchar_t* resultLabel =
+                    g_fileResult[index] == 1 ? L"[SUCCESS]" :
+                    g_fileResult[index] == 2 ? L"[VALID - OTHER SIGNER]" :
+                    g_fileResult[index] == 3 ? L"[VALID - IDENTITY UNVERIFIED]" :
+                    g_fileResult[index] == -1 ? L"[FAILED]" : L"[PENDING]";
                 HRESULT formatResult = StringCchPrintfW(display, displayChars,
-                    L"%ls %ls",
-                    g_fileResult[index] == 1 ? L"[SUCCESS]" : L"[FAILED]",
-                    g_files[index]);
+                    L"%ls %ls", resultLabel, g_files[index]);
                 if (SUCCEEDED(formatResult)) {
                     SendMessageW(g_list, LB_DELETESTRING, index, 0);
                     SendMessageW(g_list, LB_INSERTSTRING, index, (LPARAM)display);

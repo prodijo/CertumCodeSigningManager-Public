@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1.6-dev (provider status and Auto Detect refinement)
+## 1.1.6 (release candidate – provider status and Auto Detect refinement)
 
 - Added an operation-local choice dialog when Auto Detect finds two configured certificates from distinct provider sources and cannot determine the intended source reliably. The saved Auto Detect preference is not changed by this prompt.
 - Kept the Auto Detect main-window status general to avoid stale device/provider predictions.
@@ -9,7 +9,7 @@
 - Replaced TaskDialog-based certificate selection with a native Win32 window to avoid the TaskDialog/Common Controls activation-context dependency.
 - Configured static C runtime linkage for Debug and Release builds.
 - Added a standalone user guide and expanded GitHub documentation audit.
-- Windows rebuild and runtime validation of this exact source package remain required.
+- Windows rebuild and runtime validation of this exact release-candidate source package remain required.
 
 ## 1.1.6-dev (Auto Detect virtual-card diagnostics)
 

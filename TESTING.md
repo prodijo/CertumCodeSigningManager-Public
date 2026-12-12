@@ -12,6 +12,14 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Run Verify and confirm Windows Authenticode verification succeeds.
 - Repeat with the card removed; confirm the operation fails safely and reports the provider/key-access problem.
 
+## 1A. Verify result classification
+
+- Verify a disposable file signed by the configured Certum certificate; expect green **[SUCCESS]**.
+- Verify a known-good Microsoft-signed Windows executable; expect green **[VALID - OTHER SIGNER]**, with Authenticode verification successful and configured-certificate match **NO**.
+- Verify a validly signed file when signer details or the configured thumbprint cannot be compared; expect orange **[VALID - IDENTITY UNVERIFIED]**.
+- Verify an unsigned or modified test file; expect red **[FAILED]**.
+- Confirm that a valid other-signer result is counted as successfully verified, not as a failed verification.
+
 ## 2. SimplySign certificate selection
 
 - Sign in to SimplySign Desktop using the Certum-provided OTP flow.

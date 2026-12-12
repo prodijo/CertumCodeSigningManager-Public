@@ -1,11 +1,11 @@
 # Certum Code Signing Manager – User Guide
 
-**Version:** 1.1.6-dev  
+**Version:** 1.1.6  
 **Platform:** Windows 10 / Windows 11 (x64)
 
 This guide describes the main workflow for signing and verifying files with a Certum code-signing certificate available to the current Windows user. The application is a front end for Windows certificate providers and Microsoft's SignTool; it does not contain or export your private key.
 
-> **Development status:** This is a development build. Validate the exact application build, certificate provider, Windows version, and signing workflow in a controlled environment before using it for production releases.
+> **Release-candidate status:** Complete the Windows build and runtime validation checklist for this exact source revision before using the application for production signing.
 
 ## 1. What you need
 
@@ -73,9 +73,14 @@ If Windows reports that a file is in use, close the application that is using it
 
 ## 6. Verify an existing signature
 
-Use the application's verification operation to check Authenticode status and signer information. Confirm that the signer is the intended certificate, not merely that the file has some valid signature.
+Use the application's verification operation to check Authenticode status and signer information. The result distinguishes signature validity from the configured-certificate identity:
 
-A valid Authenticode signature establishes publisher identity and detects changes covered by the Authenticode digest. It does not prove that the file is safe, benign, or free of vulnerabilities. Review the file before signing or running it.
+- **[SUCCESS]** (green): Windows Authenticode verification succeeded and the signer matches the configured certificate.
+- **[VALID - OTHER SIGNER]** (green): Windows Authenticode verification succeeded, but the signer is a different certificate (for example, a Microsoft-signed Windows component). This is not a signature failure.
+- **[VALID - IDENTITY UNVERIFIED]** (orange): Windows Authenticode verification succeeded, but the application could not compare the signer with the configured certificate (for example, signer details or a valid configured thumbprint were unavailable).
+- **[FAILED]** (red): Windows Authenticode verification did not succeed.
+
+A green result does not mean that the signer matches your configured Certum certificate unless the label is **[SUCCESS]**. A valid Authenticode signature establishes publisher identity and detects changes covered by the Authenticode digest. It does not prove that the file is safe, benign, or free of vulnerabilities. Review the file before signing or running it.
 
 ## 7. PowerShell scripts (`.ps1`)
 
