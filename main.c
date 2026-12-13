@@ -69,6 +69,7 @@
 #define WM_APP_PROCESS_DONE (WM_APP + 41)
 #define WM_APP_STATUS_TEXT (WM_APP + 42)
 #define WM_APP_FILE_RESULT (WM_APP + 43)
+#define WM_APP_SOURCE_CHECK_DONE (WM_APP + 44)
 #define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
 static HINSTANCE g_hinst;
@@ -101,6 +102,12 @@ static HMODULE g_richEditModule = NULL;
 static HANDLE g_processThread = NULL;
 static volatile LONG g_processRunning = 0;
 static BOOL g_processProducedResults = FALSE;
+/* Set only while a SimplySign-backed signing batch is active. */
+static volatile LONG g_cloudSigningActive = 0;
+/* Expensive provider/private-key readiness checks run off the UI thread. */
+static HANDLE g_sourceCheckThread = NULL;
+static volatile LONG g_sourceCheckRunning = 0;
+static volatile LONG g_cachedSigningSourceAvailable = 0;
 
 /* Store only non-secret preferences. Never store a smart-card PIN or private key. */
 static BOOL registry_read_string(HKEY key, const wchar_t* name, wchar_t* value, DWORD cch)
@@ -1298,6 +1305,51 @@ static BOOL log_result(const wchar_t* action, const wchar_t* file,
     return csvOK && techOK;
 }
 
+/* Process-name helper is defined below; declare it before worker use. */
+static BOOL process_name_running(const wchar_t* exeName);
+static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
+    wchar_t* providerName, size_t providerCch, BOOL* privateKeyAvailable,
+    DWORD* privateKeyStatus, BOOL* isCng);
+
+/* The SimplySign login dialog is owned by SimplySign Desktop and may close
+   while the desktop process itself remains running. Detect that transition. */
+typedef struct { BOOL found; } SIMPLYSIGN_DIALOG_SEARCH;
+static BOOL CALLBACK find_simplysign_login_dialog(HWND window, LPARAM parameter)
+{
+    SIMPLYSIGN_DIALOG_SEARCH* search = (SIMPLYSIGN_DIALOG_SEARCH*)parameter;
+    wchar_t title[128] = L"";
+    wchar_t className[64] = L"";
+    if (!search || search->found) return FALSE;
+    GetWindowTextW(window, title, (int)ARRAY_COUNT(title));
+    GetClassNameW(window, className, (int)ARRAY_COUNT(className));
+    if (_wcsicmp(title, L"SimplySign Desktop") == 0 &&
+        _wcsicmp(className, L"#32770") == 0 && IsWindowVisible(window)) {
+        search->found = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+static BOOL simplysign_login_dialog_visible(void)
+{
+    SIMPLYSIGN_DIALOG_SEARCH search = { FALSE };
+    EnumWindows(find_simplysign_login_dialog, (LPARAM)&search);
+    return search.found;
+}
+static BOOL simplysign_cloud_key_available(void)
+{
+    static wchar_t thumbprint[128];
+    static wchar_t provider[256];
+    BOOL keyAvailable = FALSE, isCng = FALSE;
+    DWORD keyStatus = ERROR_SUCCESS;
+    thumbprint[0] = L'\0';
+    provider[0] = L'\0';
+    if (!g_cert || !GetWindowTextW(g_cert, thumbprint, (int)ARRAY_COUNT(thumbprint)))
+        return FALSE;
+    return get_certificate_provider_info(thumbprint, provider, ARRAY_COUNT(provider),
+        &keyAvailable, &keyStatus, &isCng) &&
+        text_contains_simplysign(provider) && keyAvailable;
+}
+
 static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD* code)
 {
     static wchar_t tool[PATH_CAP] = L"", cmd[PATH_CAP * 2] = L"";
@@ -1367,6 +1419,9 @@ static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD*
     }
 
     ULONGLONG startTick = GetTickCount64();
+    ULONGLONG lastCloudCheckTick = 0;
+    ULONGLONG loginDialogClosedTick = 0;
+    BOOL loginDialogSeen = FALSE;
     BOOL processDone = FALSE;
     for (;;) {
         DWORD available = 0;
@@ -1399,6 +1454,54 @@ static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD*
             else if (got) outputTruncated = TRUE;
         }
 
+        ULONGLONG nowTick = GetTickCount64();
+        if (InterlockedCompareExchange(&g_cloudSigningActive, 0, 0) != 0) {
+            BOOL loginDialogVisible = simplysign_login_dialog_visible();
+            if (loginDialogVisible) {
+                loginDialogSeen = TRUE;
+                loginDialogClosedTick = 0;
+            }
+            else if (loginDialogSeen && loginDialogClosedTick == 0) {
+                loginDialogClosedTick = nowTick;
+            }
+            /* After the login dialog closes, allow the provider a short time
+               to publish the authenticated key. If it remains unavailable,
+               treat this as Cancel/failed authentication and stop this child. */
+            if (loginDialogSeen && loginDialogClosedTick != 0 &&
+                nowTick - loginDialogClosedTick >= 1200 &&
+                !simplysign_cloud_key_available()) {
+                TerminateProcess(pi.hProcess, ERROR_CANCELLED);
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                *code = ERROR_CANCELLED;
+                if (wcslen(out) + 112 < outcap)
+                    wcscat_s(out, outcap, L"\r\nSimplySign authentication was cancelled or failed. The signing batch was stopped.");
+                CloseHandle(rd);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return FALSE;
+            }
+            if ((lastCloudCheckTick == 0 || nowTick - lastCloudCheckTick >= 1000)) {
+                lastCloudCheckTick = nowTick;
+                BOOL cloudStillRunning = process_name_running(L"SimplySign.exe") ||
+                    process_name_running(L"SimplySignDesktop.exe") ||
+                    process_name_running(L"SimplySign.Desktop.exe");
+                if (!cloudStillRunning) {
+                /* Do not release the process handle while SignTool may still
+                   be alive. Wait until the terminated child has exited so a
+                   cancelled SimplySign prompt cannot leave orphaned work. */
+                TerminateProcess(pi.hProcess, ERROR_CANCELLED);
+                WaitForSingleObject(pi.hProcess, INFINITE);
+                *code = ERROR_CANCELLED;
+                if (wcslen(out) + 96 < outcap)
+                    wcscat_s(out, outcap, L"\r\nSigning cancelled because SimplySign Desktop was closed or its session ended.");
+                CloseHandle(rd);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return FALSE;
+                }
+            }
+        }
+
         DWORD wait = WaitForSingleObject(pi.hProcess, 50);
         if (wait == WAIT_OBJECT_0) {
             processDone = TRUE;
@@ -1416,7 +1519,7 @@ static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD*
         if (GetTickCount64() - startTick >= (ULONGLONG)SIGNTOOL_TIMEOUT_MS) {
             timedOut = TRUE;
             TerminateProcess(pi.hProcess, ERROR_TIMEOUT);
-            WaitForSingleObject(pi.hProcess, 5000);
+            WaitForSingleObject(pi.hProcess, INFINITE);
             break;
         }
     }
@@ -1434,7 +1537,7 @@ static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD*
         processDone = (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0);
     if (!processDone && readError) {
         TerminateProcess(pi.hProcess, ERROR_READ_FAULT);
-        WaitForSingleObject(pi.hProcess, 5000);
+        WaitForSingleObject(pi.hProcess, INFINITE);
         processDone = (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0);
     }
     if (!processDone || !GetExitCodeProcess(pi.hProcess, code)) {
@@ -1875,6 +1978,7 @@ static BOOL select_auto_operation_certificate(wchar_t* thumbprint, size_t thumbC
     wchar_t physicalProvider[256] = L"";
     wchar_t cloudProvider[256] = L"";
     BOOL privateKey = FALSE, isCng = FALSE;
+    BOOL cloudPrivateKeyAvailable = FALSE;
     DWORD keyStatus = ERROR_SUCCESS;
     BOOL physicalOk = FALSE, cloudOk = FALSE;
     BOOL simplySignRunning;
@@ -1902,8 +2006,10 @@ static BOOL select_auto_operation_certificate(wchar_t* thumbprint, size_t thumbC
     privateKey = FALSE; isCng = FALSE; keyStatus = ERROR_SUCCESS;
     if (cloud[0] && get_certificate_provider_info(cloud, cloudProvider,
             ARRAY_COUNT(cloudProvider), &privateKey, &keyStatus, &isCng) &&
-        text_contains_simplysign(cloudProvider))
+        text_contains_simplysign(cloudProvider)) {
+        cloudPrivateKeyAvailable = privateKey;
         cloudOk = TRUE;
+    }
 
     if (!physicalOk || !cloudOk || _wcsicmp(physical, cloud) == 0)
         return TRUE;
@@ -1923,7 +2029,7 @@ static BOOL select_auto_operation_certificate(wchar_t* thumbprint, size_t thumbC
         return TRUE;
     }
     /* If only the SimplySign session is available, select it directly. */
-    if (simplySignRunning && wcscmp(cardStatus, L"Card detected") != 0) {
+    if (simplySignRunning && cloudPrivateKeyAvailable && wcscmp(cardStatus, L"Card detected") != 0) {
         StringCchCopyW(thumbprint, thumbCch, cloud);
         g_autoOperationSource = 2;
         return TRUE;
@@ -2404,12 +2510,12 @@ static BOOL confirm_expected_certificate_provider(const wchar_t* thumbprint)
            SimplySign was not found; the certificate's CSP/KSP remains authoritative. */
         if (isSimplySign && !privateKeyAvailable) {
             swprintf_s(message, ARRAY_COUNT(message),
-                L"Auto Detect identified a SimplySign Cloud certificate. Windows could not open its private key silently (status 0x%08lX).\r\n\r\n"
-                L"Sign in to SimplySign Desktop and confirm that the cloud certificate is available.\r\n\r\n"
-                L"Continue and let SignTool test access to the cloud private key?",
+                L"Auto Detect identified a SimplySign Cloud certificate, but Windows cannot currently open its private key (status 0x%08lX).\r\n\r\n"
+                L"Sign in to SimplySign Desktop and wait until the cloud key is available. The signing operation was not started, so no repeated login prompt will be triggered.",
                 privateKeyStatus);
-            return MessageBoxW(g_hwnd, message, L"SimplySign cloud access",
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
+            MessageBoxW(g_hwnd, message, L"SimplySign is not authenticated",
+                MB_OK | MB_ICONWARNING);
+            return FALSE;
         }
         return TRUE;
     }
@@ -2677,7 +2783,8 @@ static void add_files(void)
     ZeroMemory(buf, sizeof(buf));
     OPENFILENAMEW o = { 0 };
     o.lStructSize = sizeof(o); o.hwndOwner = g_hwnd;
-    o.lpstrFilter = L"Signable files (*.exe;*.dll;*.msi;*.sys;*.ocx;*.cab;*.ps1)\0*.exe;*.dll;*.msi;*.sys;*.ocx;*.cab;*.ps1\0All files (*.*)\0*.*\0";
+    o.lpstrFilter = L"Supported files (*.exe;*.dll;*.msi;*.sys;*.ocx;*.cab;*.ps1)\0*.exe;*.dll;*.msi;*.sys;*.ocx;*.cab;*.ps1\0";
+    o.nFilterIndex = 1;
     o.lpstrFile = buf; o.nMaxFile = (DWORD)ARRAY_COUNT(buf);
     o.lpstrInitialDir = g_lastFolder[0] ? g_lastFolder : NULL;
     o.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
@@ -3056,7 +3163,126 @@ static BOOL is_valid_sha1_thumbprint(const wchar_t* value)
     return normalize_sha1(value, normalized);
 }
 
-/* Enable actions only when their required configuration is available. */
+/* A signing source must be present before the Sign action is enabled.
+   This is a readiness check only: it never opens a private key or prompts
+   for a PIN/SimplySign confirmation. */
+static BOOL signing_source_available_for_thumbprint(const wchar_t* thumbprint,
+    BOOL physicalCardAvailable, BOOL simplySignAvailable)
+{
+    wchar_t provider[256] = L"";
+    BOOL privateKeyAvailable = FALSE;
+    BOOL isCng = FALSE;
+    DWORD keyStatus = ERROR_SUCCESS;
+
+    if (!thumbprint || !thumbprint[0] ||
+        !get_certificate_provider_info(thumbprint, provider,
+            ARRAY_COUNT(provider), &privateKeyAvailable, &keyStatus, &isCng))
+        return FALSE;
+
+    if (text_contains_simplysign(provider))
+        /* A running SimplySign process is not proof of an authenticated cloud
+           session. Require a successful silent private-key open as well. */
+        return simplySignAvailable && privateKeyAvailable;
+
+    return physicalCardAvailable;
+}
+
+static BOOL is_signing_source_available(void)
+{
+    wchar_t thumbprint[128] = L"";
+    wchar_t physicalThumbprint[128] = L"";
+    wchar_t cloudThumbprint[128] = L"";
+    wchar_t readerStatus[128] = L"";
+    wchar_t cardStatus[128] = L"";
+    HKEY key = NULL;
+    BOOL physicalCardAvailable;
+    BOOL simplySignAvailable;
+    BOOL physicalAvailable = FALSE;
+    BOOL cloudAvailable = FALSE;
+
+    get_smartcard_reader_status(readerStatus, ARRAY_COUNT(readerStatus),
+        cardStatus, ARRAY_COUNT(cardStatus));
+    physicalCardAvailable = (wcscmp(cardStatus, L"Card detected") == 0);
+    simplySignAvailable = process_name_running(L"SimplySign.exe") ||
+        process_name_running(L"SimplySignDesktop.exe") ||
+        process_name_running(L"SimplySign.Desktop.exe");
+
+    if (g_certificateSource == 1 || g_certificateSource == 2) {
+        GetWindowTextW(g_cert, thumbprint, (int)ARRAY_COUNT(thumbprint));
+        return signing_source_available_for_thumbprint(thumbprint,
+            g_certificateSource == 1 && physicalCardAvailable,
+            g_certificateSource == 2 && simplySignAvailable);
+    }
+
+    /* Auto Detect has independent certificate thumbprints for the two
+       providers. A configured certificate alone does not mean its device or
+       cloud session is currently available. */
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0,
+            KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        registry_read_string(key, L"CertificateSHA1_Physical",
+            physicalThumbprint, ARRAY_COUNT(physicalThumbprint));
+        registry_read_string(key, L"CertificateSHA1_SimplySign",
+            cloudThumbprint, ARRAY_COUNT(cloudThumbprint));
+        RegCloseKey(key);
+    }
+
+    if (physicalCardAvailable)
+        physicalAvailable = signing_source_available_for_thumbprint(
+            physicalThumbprint, TRUE, FALSE);
+    if (simplySignAvailable)
+        cloudAvailable = signing_source_available_for_thumbprint(
+            cloudThumbprint, FALSE, TRUE);
+
+    return physicalAvailable || cloudAvailable;
+}
+
+static DWORD WINAPI signing_source_check_worker(LPVOID unused)
+{
+    BOOL available = is_signing_source_available();
+    InterlockedExchange(&g_cachedSigningSourceAvailable, available ? 1 : 0);
+    if (!PostMessageW(g_hwnd, WM_APP_SOURCE_CHECK_DONE, 0, 0))
+        InterlockedExchange(&g_sourceCheckRunning, 0);
+    (void)unused;
+    return 0;
+}
+static void request_signing_source_check(void)
+{
+    if (InterlockedCompareExchange(&g_sourceCheckRunning, 1, 0) != 0)
+        return;
+    g_sourceCheckThread = CreateThread(NULL, 0, signing_source_check_worker,
+        NULL, 0, NULL);
+    if (!g_sourceCheckThread)
+        InterlockedExchange(&g_sourceCheckRunning, 0);
+}
+
+/* Return one concise, actionable reason without opening a provider key on the UI thread. */
+static void update_signing_readiness_text(void)
+{
+    BOOL simplyRunning = process_name_running(L"SimplySign.exe") ||
+        process_name_running(L"SimplySignDesktop.exe") ||
+        process_name_running(L"SimplySign.Desktop.exe");
+    wchar_t reader[128] = L"", card[128] = L"";
+    if (!g_signStatus) return;
+    if (g_count <= 0) {
+        SetWindowTextW(g_signStatus, L"Add at least one file to enable signing and verification.");
+        return;
+    }
+    if (InterlockedCompareExchange(&g_cachedSigningSourceAvailable, 0, 0) != 0) {
+        SetWindowTextW(g_signStatus, L"A signing source is authenticated and available. Ready to sign.");
+        return;
+    }
+    if (g_certificateSource == 2 || (g_certificateSource == 0 && simplyRunning)) {
+        SetWindowTextW(g_signStatus, L"SimplySign is running but not authenticated or the cloud key is unavailable. Complete sign-in.");
+        return;
+    }
+    get_smartcard_reader_status(reader, ARRAY_COUNT(reader), card, ARRAY_COUNT(card));
+    if (g_certificateSource == 1 && wcscmp(card, L"Card detected") != 0)
+        SetWindowTextW(g_signStatus, L"No physical signing card is detected. Insert the Certum card.");
+    else
+        SetWindowTextW(g_signStatus, L"No signing source is currently available. Sign in to SimplySign or insert the physical card.");
+}
+
+/* Enable actions only when their required configuration and source are available. */
 static void update_action_buttons(void)
 {
     static wchar_t toolPath[PATH_CAP];
@@ -3080,9 +3306,15 @@ static void update_action_buttons(void)
     for (int i = 0; i < g_count; ++i)
         if (!is_powershell_script(g_files[i])) { needsSignTool = TRUE; break; }
 
-    /* PowerShell scripts use Windows Authenticode cmdlets; other formats use SignTool. */
-    EnableWindow(GetDlgItem(g_hwnd, ID_SIGN), (!needsSignTool || toolReady) && shaValid && timestampValid);
-    EnableWindow(GetDlgItem(g_hwnd, ID_VERIFY), (!needsSignTool || toolReady));
+    /* Sign requires a queued file, a configured certificate, valid timestamp
+       settings, SignTool when needed, and an available selected signing source.
+       Verify does not require a signing certificate or signing source. */
+    EnableWindow(GetDlgItem(g_hwnd, ID_SIGN),
+        g_count > 0 && InterlockedCompareExchange(&g_cachedSigningSourceAvailable, 0, 0) != 0 &&
+        (!needsSignTool || toolReady) && shaValid && timestampValid);
+    EnableWindow(GetDlgItem(g_hwnd, ID_VERIFY),
+        g_count > 0 && (!needsSignTool || toolReady));
+    update_signing_readiness_text();
 }
 
 /* Keep the main status line synchronized with the configuration fields.
@@ -3126,7 +3358,8 @@ static void update_configuration_status(void)
     else if (!timestampValid)
         SetWindowTextW(g_signStatus, L"Timestamp URL is missing or invalid. Enter a valid http:// or https:// timestamp service URL.");
     else
-        SetWindowTextW(g_signStatus, L"Configuration format is valid. Certificate SHA-1 and timestamp URL are set. Refresh certificate status to check Windows-store availability.");
+        SetWindowTextW(g_signStatus, L"Configuration format is valid.");
+    update_action_buttons();
 }
 
 static BOOL is_valid_http_url(const wchar_t* value)
@@ -3373,6 +3606,23 @@ static void process(BOOL verify_only)
     }
     else if (verify_only) cert[0] = L'\0';
 
+    if (!verify_only && (g_certificateSource == 2 || g_autoOperationSource == 2)) {
+        wchar_t cloudProvider[256] = L"";
+        BOOL cloudKeyAvailable = FALSE, cloudIsCng = FALSE;
+        DWORD cloudKeyStatus = ERROR_SUCCESS;
+        BOOL cloudRunning = process_name_running(L"SimplySign.exe") ||
+            process_name_running(L"SimplySignDesktop.exe") ||
+            process_name_running(L"SimplySign.Desktop.exe");
+        if (!cloudRunning || !get_certificate_provider_info(cert, cloudProvider,
+                ARRAY_COUNT(cloudProvider), &cloudKeyAvailable, &cloudKeyStatus, &cloudIsCng) ||
+            !text_contains_simplysign(cloudProvider) || !cloudKeyAvailable) {
+            status(!cloudRunning ?
+                L"Signing stopped: SimplySign Desktop is not running. Start it and complete sign-in before retrying." :
+                L"Signing stopped: SimplySign is running, but the cloud private key is not available. Complete sign-in and retry. No SignTool login prompt was started.");
+            return;
+        }
+    }
+
     if (!verify_only && !is_valid_sha1_thumbprint(cert)) {
         MessageBoxW(g_hwnd, L"Enter a valid certificate SHA-1 thumbprint (40 hexadecimal characters).",
             L"Invalid certificate identifier", MB_OK | MB_ICONWARNING);
@@ -3406,6 +3656,9 @@ static void process(BOOL verify_only)
         return;
     }
 
+    InterlockedExchange(&g_cloudSigningActive,
+        (!verify_only && (g_certificateSource == 2 || g_autoOperationSource == 2)) ? 1 : 0);
+
     size_t used = 0;
     int successCount = 0, failedCount = 0, logFailedCount = 0;
     int signSuccess = 0, signFailed = 0, verifySuccess = 0, verifyFailed = 0;
@@ -3420,8 +3673,22 @@ static void process(BOOL verify_only)
     append_result(report, reportCap, &used,
         verify_only ? L"VERIFICATION RESULTS\r\n\r\n" : L"SIGNING AND VERIFICATION RESULTS\r\n\r\n");
 
+    BOOL cloudBatchStopped = FALSE;
     for (int i = 0; i < g_count; ++i)
     {
+        if (InterlockedCompareExchange(&g_cloudSigningActive, 0, 0) != 0 &&
+            !process_name_running(L"SimplySign.exe") &&
+            !process_name_running(L"SimplySignDesktop.exe") &&
+            !process_name_running(L"SimplySign.Desktop.exe")) {
+            for (int remaining = i; remaining < g_count; ++remaining) {
+                g_fileResult[remaining] = -1;
+                ++failedCount;
+                ++signFailed;
+                append_result(report, reportCap, &used,
+                    L"Signing cancelled: SimplySign Desktop was closed or its session ended. Remaining files were not processed.\r\n");
+            }
+            break;
+        }
         /* Clear both buffers before processing each file. */
         signOutput[0] = L'\0';
         verifyOutput[0] = L'\0';
@@ -3687,6 +3954,32 @@ static void process(BOOL verify_only)
             append_result(report, reportCap, &used,
                 L"WARNING: The result could not be fully written to the log files. Check the log folder and disk permissions.\r\n\r\n");
         }
+
+        /* A SimplySign login dialog belongs to the provider, not to an
+           individual file. If cloud signing fails (including user pressing
+           Cancel in the SimplySign login dialog), stop the whole batch so
+           the next file cannot trigger the same login dialog again. */
+        if (!verify_only && !signOK &&
+            (g_certificateSource == 2 || g_autoOperationSource == 2)) {
+            cloudBatchStopped = TRUE;
+            for (int remaining = i + 1; remaining < g_count; ++remaining) {
+                static wchar_t cancelledLine[PATH_CAP + 256];
+                g_fileResult[remaining] = -1;
+                ++failedCount;
+                ++signFailed;
+                swprintf_s(cancelledLine, ARRAY_COUNT(cancelledLine),
+                    L"[NOT PROCESSED] %ls\r\nReason: Cloud signing stopped after the previous file failed or SimplySign authentication was cancelled. No further login prompts were started.\r\n\r\n",
+                    result_file_name(g_files[remaining]));
+                append_result(report, reportCap, &used, cancelledLine);
+                if (!log_result(L"Sign + verify", g_files[remaining],
+                        L"Not performed", L"Not performed",
+                        L"Cloud signing batch stopped", 
+                        L"The previous cloud-signing attempt failed or SimplySign authentication was cancelled; remaining files were not attempted."))
+                    ++logFailedCount;
+                PostMessageW(g_hwnd, WM_APP_FILE_RESULT, (WPARAM)remaining, 0);
+            }
+            break;
+        }
     }
 
     wchar_t summary[512];
@@ -3730,7 +4023,10 @@ static void process(BOOL verify_only)
     g_resultText = report;
 
     wchar_t statusText[180];
-    if (logFailedCount > 0)
+    if (cloudBatchStopped)
+        swprintf_s(statusText, ARRAY_COUNT(statusText),
+            L"Cloud signing stopped after the first failure. Remaining files were not attempted.");
+    else if (logFailedCount > 0)
         swprintf_s(statusText, ARRAY_COUNT(statusText),
             L"Completed: %d successful, %d failed. WARNING: %d log write failure(s).",
             successCount, failedCount, logFailedCount);
@@ -3765,6 +4061,7 @@ static void process(BOOL verify_only)
         status(notice);
     }
 
+    InterlockedExchange(&g_cloudSigningActive, 0);
     g_processProducedResults = TRUE;
 }
 
@@ -4053,6 +4350,14 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_APP_SOURCE_CHECK_DONE:
+        if (g_sourceCheckThread) {
+            CloseHandle(g_sourceCheckThread);
+            g_sourceCheckThread = NULL;
+        }
+        InterlockedExchange(&g_sourceCheckRunning, 0);
+        update_action_buttons();
+        return 0;
     case WM_APP_PROCESS_DONE:
         if (g_processThread) {
             CloseHandle(g_processThread);
@@ -4063,8 +4368,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         if (g_processProducedResults) show_results();
         return 0;
     case WM_TIMER:
-        if (wp == TIMER_SIMPLYSIGN_STATUS && g_certificateSource == 2) {
-            refresh_simplysign_main_status();
+        if (wp == TIMER_SIMPLYSIGN_STATUS) {
+            if (g_certificateSource == 2)
+                refresh_simplysign_main_status();
+            request_signing_source_check();
             return 0;
         }
         break;
@@ -4074,6 +4381,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
            Do not alter the user's manual/Auto Detect selection. */
         if (g_cert && g_certSourceStatus && g_certificateSource != 0)
             refresh_certificate_source_status();
+        request_signing_source_check();
+        update_action_buttons();
         return 0;
     case WM_CLOSE:
         if (InterlockedCompareExchange(&g_processRunning, 0, 0) != 0) {
@@ -4122,7 +4431,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         }
         DragFinish(drop);
         save_settings();
-        wchar_t message[448];
+        wchar_t message[1024];
         if (dropped == 1 && counts.emptyFolders == 1 &&
             counts.added == 0 && counts.duplicates == 0 &&
             counts.noSupportedFiles == 0 && counts.invalid == 0 &&
@@ -4139,8 +4448,17 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 dropped, counts.added, counts.duplicates, counts.emptyFolders,
                 counts.noSupportedFiles, counts.invalid, counts.limit, g_count, MAX_FILES);
             status(message);
-            if (counts.invalid || counts.limit || counts.emptyFolders || counts.noSupportedFiles)
+            if (counts.invalid || counts.limit || counts.emptyFolders || counts.noSupportedFiles) {
+                if (counts.invalid) {
+                    size_t used = wcslen(message);
+                    swprintf_s(message + used, ARRAY_COUNT(message) - used,
+                        L"\r\n\r\nThe rejected item may have an unsupported file type or an unavailable path."
+                        L"\r\n\r\nSupported file types:"
+                        L"\r\n.exe  .dll  .msi  .sys  .ocx  .cab  .ps1"
+                        L"\r\n\r\nShortcuts (.lnk), folders as files, and other file types are not accepted.");
+                }
                 MessageBoxW(h, message, L"Drag-and-drop results", MB_OK | MB_ICONWARNING);
+            }
         }
         return 0;
     }
@@ -4232,10 +4550,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 save_settings();
                 update_configuration_status();
                 refresh_certificate_source_status();
-                if (g_certificateSource == 2)
-                    SetTimer(h, TIMER_SIMPLYSIGN_STATUS, SIMPLYSIGN_STATUS_INTERVAL_MS, NULL);
-                else
-                    KillTimer(h, TIMER_SIMPLYSIGN_STATUS);
+                /* Keep source availability current for Auto Detect and both
+                   explicit providers, including SimplySign login/logout. */
+                SetTimer(h, TIMER_SIMPLYSIGN_STATUS, SIMPLYSIGN_STATUS_INTERVAL_MS, NULL);
+                request_signing_source_check();
             }
             return 0;
         }
@@ -4431,8 +4749,8 @@ int WINAPI wWinMain(
        action buttons now that the main window handle is valid. */
     update_configuration_status();
     refresh_certificate_source_status();
-    if (g_certificateSource == 2)
-        SetTimer(g_hwnd, TIMER_SIMPLYSIGN_STATUS, SIMPLYSIGN_STATUS_INTERVAL_MS, NULL);
+    SetTimer(g_hwnd, TIMER_SIMPLYSIGN_STATUS, SIMPLYSIGN_STATUS_INTERVAL_MS, NULL);
+    request_signing_source_check();
 
     restore_window_placement(g_hwnd);
 
