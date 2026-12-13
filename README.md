@@ -39,15 +39,35 @@ A native Windows desktop application for Authenticode signing and signature veri
 
 The provider selection expresses the expected provider and is used for diagnostics and pre-sign checks. It does not migrate a certificate between providers or independently activate SimplySign. Windows must expose the certificate and its private-key provider to the current user.
 
-A certificate being present in the Windows certificate store does not by itself prove that its private key is currently accessible. A physical smart card may require insertion and a PIN. SimplySign may require an authenticated desktop session. Process, DLL, and provider-registration checks are informational; successful signing with the intended certificate is the definitive end-to-end technical test.
+A certificate being present in the Windows certificate store does not by itself prove that its private key is currently accessible. A physical smart card may require insertion and a PIN. SimplySign may require an authenticated desktop session.
 
-For supported binary formats, the application launches the installed Microsoft SignTool after the user initiates the operation. Windows uses the CSP/KSP associated with the selected certificate. The application does not automate SimplySign OTP authentication or access authentication secrets. The SimplySign provider selector is a validation/preference check; it does not convert or migrate certificates between providers.
+Process, DLL, and provider-registration checks are informational; successful signing with the intended certificate is the definitive end-to-end technical test.
 
-**Certum policy note:** Certum has confirmed in writing that it does not restrict customers' use of Code Signing certificates in their own environments. Certum does not provide support for configuring such environments and recommends signing with SignTool or JarSigner according to its instructions. Certum's response does not explicitly address whether launching Microsoft SignTool from a third-party application after a user-initiated action is covered by its recommended manual-signing procedure. Technical success alone is not confirmation of policy approval. Users should follow Certum's current instructions and terms.
+For supported binary formats, the application launches the installed Microsoft SignTool after the user initiates the operation. Windows uses the CSP/KSP associated with the selected certificate. The application does not automate SimplySign OTP authentication or access authentication secrets.
+
+The SimplySign provider selector is a validation/preference check; it does not convert or migrate certificates between providers.
+
+### Certificate settings
+
+Certificate SHA-1 fingerprints are stored separately for Physical Card and SimplySign Cloud modes.
+
+Existing installations using the legacy `CertificateSHA1` setting migrate that value to the currently selected certificate source on first startup.
+
+## Certum policy note
+
+Certum has confirmed in writing that it does not restrict customers' use of Code Signing certificates in their own environments. Certum does not provide support for configuring such environments and recommends signing with SignTool or JarSigner according to its instructions.
+
+Certum's response does not explicitly address whether launching Microsoft SignTool from a third-party application after a user-initiated action is covered by its recommended manual-signing procedure. Technical success alone is not confirmation of policy approval. Users should follow Certum's current instructions and terms.
 
 ## PowerShell script signing
 
-PowerShell `.ps1` files are handled through Windows PowerShell Authenticode cmdlets rather than SignTool. The application checks an existing script signature before signing and performs a post-sign verification. SimplySign mode intentionally does not use this PowerShell signing path; its documented workflow in this application is limited to file types handled through SignTool. Review script contents before signing: a valid signature confirms publisher integrity, not that a script is safe to execute.
+PowerShell `.ps1` files are handled through Windows PowerShell Authenticode cmdlets rather than SignTool.
+
+The application checks an existing script signature before signing and performs a post-sign verification.
+
+SimplySign mode intentionally does not use this PowerShell signing path; its documented workflow in this application is limited to file types handled through SignTool.
+
+Review script contents before signing: a valid signature confirms publisher integrity, not that a script is safe to execute.
 
 ## Requirements
 
@@ -61,10 +81,25 @@ PowerShell `.ps1` files are handled through Windows PowerShell Authenticode cmdl
 
 1. Open `CertumCodeSigningManager.sln` in Visual Studio.
 2. Select `Debug` or `Release` and `x64`.
-3. Build the solution.
-4. Test with a controlled certificate and non-production files before signing release artifacts.
+3. Ensure that the required platform toolset is installed.
+4. Build the solution.
+5. Test with a controlled certificate and non-production files before signing release artifacts.
 
 The project currently specifies the Visual Studio `v145` platform toolset. Use a Visual Studio installation that provides this toolset, or change the project toolset deliberately for another environment.
+
+## Testing and validation
+
+The application is a release candidate and has not been validated across all Windows versions, SDK releases, smart-card middleware, or certificate providers.
+
+Before treating a build as production-ready:
+
+- Complete the checks in [TESTING.md](TESTING.md).
+- Verify signing and signature verification with the intended certificate.
+- Test the supported certificate providers and their expected authentication requirements.
+- Test relevant error and cancellation scenarios.
+- Confirm that no private keys, credentials, authentication tokens, or sensitive signing logs are included in the repository.
+
+Successful compilation alone does not establish that all signing providers and runtime environments work correctly.
 
 ## Security
 
@@ -73,12 +108,12 @@ The project currently specifies the Visual Studio `v145` platform toolset. Use a
 - The certificate thumbprint identifies a certificate; it is not a private key. Avoid hard-coding personal certificate defaults.
 - See [SECURITY.md](SECURITY.md) for security reporting and operational notes.
 
-## Known limitations and validation notes
+## Known limitations
 
 - File-in-use detection is best-effort. It recognizes common SignTool/Windows sharing- and lock-violation messages and HRESULTs; localized or provider-specific errors may not be classified as a file lock.
 - When a lock is recognized, the application displays an actionable warning and retains the detailed diagnostic output in the results/log.
 - A failed signing operation should be followed by a signature check before retrying; do not assume that a failed process left the file unchanged.
-- The application has not been validated across all Windows versions, SDK releases, smart-card middleware, or certificate providers. See `TESTING.md` and complete the Windows tests before release.
+- Compatibility with all Windows versions, SDK releases, smart-card middleware, and certificate providers has not been established. See `TESTING.md` for the validation checklist.
 
 ## License
 
@@ -87,8 +122,3 @@ This project is distributed under the MIT License. See [LICENSE](LICENSE).
 ## Author
 
 Jorma Rodionoff
-
-
-## Certificate settings
-
-Certificate SHA-1 fingerprints are stored separately for Physical Card and SimplySign Cloud modes. Existing installations using the legacy `CertificateSHA1` setting migrate that value to the currently selected certificate source on first startup.
