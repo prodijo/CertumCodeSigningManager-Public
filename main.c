@@ -438,14 +438,14 @@ static BOOL find_signtool_in_sdk_root_arch(const wchar_t* root, const wchar_t* a
 
 static BOOL find_signtool_in_sdk_root(const wchar_t* root, wchar_t* result, size_t cch)
 {
-    /* For this x64 application, always prefer the newest x64 SignTool.
-       Use x86 only as a last resort when the SDK has no x64 copy. */
-    if (find_signtool_in_sdk_root_arch(root, L"x64", result, cch)) return TRUE;
+    /* Prefer x86 SignTool for this application's supported signing workflow.
+       Fall back to x64 only when no valid x86 copy is installed. */
     if (find_signtool_in_sdk_root_arch(root, L"x86", result, cch)) return TRUE;
+    if (find_signtool_in_sdk_root_arch(root, L"x64", result, cch)) return TRUE;
 
     static wchar_t candidate[PATH_CAP];
     if (SUCCEEDED(StringCchPrintfW(candidate, ARRAY_COUNT(candidate),
-        L"%ls\\bin\\x64\\signtool.exe", root)) &&
+        L"%ls\\bin\\x86\\signtool.exe", root)) &&
         try_signtool_candidate(candidate, result, cch)) return TRUE;
     return FALSE;
 }
@@ -1471,7 +1471,7 @@ static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD*
             if (loginDialogSeen && loginDialogClosedTick != 0 &&
                 nowTick - loginDialogClosedTick >= 1200 &&
                 (lastCloudKeyCheckTick == 0 ||
-                 nowTick - lastCloudKeyCheckTick >= 1000)) {
+                    nowTick - lastCloudKeyCheckTick >= 1000)) {
                 lastCloudKeyCheckTick = nowTick;
                 if (!simplysign_cloud_key_available()) {
                     TerminateProcess(pi.hProcess, ERROR_CANCELLED);
@@ -1491,18 +1491,18 @@ static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD*
                     process_name_running(L"SimplySignDesktop.exe") ||
                     process_name_running(L"SimplySign.Desktop.exe");
                 if (!cloudStillRunning) {
-                /* Do not release the process handle while SignTool may still
-                   be alive. Wait until the terminated child has exited so a
-                   cancelled SimplySign prompt cannot leave orphaned work. */
-                TerminateProcess(pi.hProcess, ERROR_CANCELLED);
-                WaitForSingleObject(pi.hProcess, INFINITE);
-                *code = ERROR_CANCELLED;
-                if (wcslen(out) + 96 < outcap)
-                    wcscat_s(out, outcap, L"\r\nSigning cancelled because SimplySign Desktop was closed or its session ended.");
-                CloseHandle(rd);
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-                return FALSE;
+                    /* Do not release the process handle while SignTool may still
+                       be alive. Wait until the terminated child has exited so a
+                       cancelled SimplySign prompt cannot leave orphaned work. */
+                    TerminateProcess(pi.hProcess, ERROR_CANCELLED);
+                    WaitForSingleObject(pi.hProcess, INFINITE);
+                    *code = ERROR_CANCELLED;
+                    if (wcslen(out) + 96 < outcap)
+                        wcscat_s(out, outcap, L"\r\nSigning cancelled because SimplySign Desktop was closed or its session ended.");
+                    CloseHandle(rd);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    return FALSE;
                 }
             }
         }
@@ -1845,17 +1845,17 @@ static BOOL get_certificate_provider_info(const wchar_t* thumbprint,
            ANSI value into a byte buffer, then convert it to UTF-16. */
         DWORD cbAnsi = 0;
         if (CryptGetProvParam((HCRYPTPROV)keyHandle, PP_NAME,
-                NULL, &cbAnsi, 0) && cbAnsi > 0 && cbAnsi <= 4096) {
+            NULL, &cbAnsi, 0) && cbAnsi > 0 && cbAnsi <= 4096) {
             char* ansiProviderName = (char*)HeapAlloc(
                 GetProcessHeap(), HEAP_ZERO_MEMORY, cbAnsi + 1);
             if (ansiProviderName) {
                 DWORD cbRead = cbAnsi;
                 if (CryptGetProvParam((HCRYPTPROV)keyHandle, PP_NAME,
-                        (BYTE*)ansiProviderName, &cbRead, 0)) {
+                    (BYTE*)ansiProviderName, &cbRead, 0)) {
                     ansiProviderName[cbAnsi] = '\0';
                     if (!MultiByteToWideChar(CP_ACP, 0,
-                            ansiProviderName, -1, providerName,
-                            (int)providerCch)) {
+                        ansiProviderName, -1, providerName,
+                        (int)providerCch)) {
                         providerName[0] = L'\0';
                     }
                 }
@@ -1958,8 +1958,8 @@ static int show_certificate_choice_dialog(void)
     GetWindowRect(g_hwnd, &owner);
     GetWindowRect(dlg, &wr);
     SetWindowPos(dlg, NULL,
-        owner.left + ((owner.right-owner.left)-(wr.right-wr.left))/2,
-        owner.top + ((owner.bottom-owner.top)-(wr.bottom-wr.top))/2,
+        owner.left + ((owner.right - owner.left) - (wr.right - wr.left)) / 2,
+        owner.top + ((owner.bottom - owner.top) - (wr.bottom - wr.top)) / 2,
         0, 0, SWP_NOSIZE | SWP_NOZORDER);
     EnableWindow(g_hwnd, FALSE);
     ShowWindow(dlg, SW_SHOW);
@@ -1994,7 +1994,7 @@ static BOOL select_auto_operation_certificate(wchar_t* thumbprint, size_t thumbC
     g_autoOperationSource = 0;
     if (g_certificateSource != 0) return TRUE;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0,
-            KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+        KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
         return TRUE;
 
     registry_read_string(key, L"CertificateSHA1_Physical", physical,
@@ -2004,13 +2004,13 @@ static BOOL select_auto_operation_certificate(wchar_t* thumbprint, size_t thumbC
     RegCloseKey(key);
 
     if (physical[0] && get_certificate_provider_info(physical, physicalProvider,
-            ARRAY_COUNT(physicalProvider), &privateKey, &keyStatus, &isCng) &&
+        ARRAY_COUNT(physicalProvider), &privateKey, &keyStatus, &isCng) &&
         !text_contains_simplysign(physicalProvider))
         physicalOk = TRUE;
 
     privateKey = FALSE; isCng = FALSE; keyStatus = ERROR_SUCCESS;
     if (cloud[0] && get_certificate_provider_info(cloud, cloudProvider,
-            ARRAY_COUNT(cloudProvider), &privateKey, &keyStatus, &isCng) &&
+        ARRAY_COUNT(cloudProvider), &privateKey, &keyStatus, &isCng) &&
         text_contains_simplysign(cloudProvider)) {
         cloudPrivateKeyAvailable = privateKey;
         cloudOk = TRUE;
@@ -2474,7 +2474,7 @@ static void log_signing_preflight(const wchar_t* thumbprint,
         L"Timestamp URL: %ls\r\n"
         L"Note: silent key access is diagnostic only; it does not prove interactive signing will fail.\r\n"
         L"------------------------------------------------------------\r\n",
-        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
         source, thumbprint ? thumbprint : L"", certFound ? L"Yes" : L"No",
         provider[0] ? provider : L"Unavailable",
         isCng ? L"CNG/KSP" : L"CryptoAPI/CSP",
@@ -2726,48 +2726,68 @@ static BOOL browse_for_signtool(HWND owner, const wchar_t* currentPath,
 {
     OPENFILENAMEW ofn;
     wchar_t* fileBuffer = NULL;
-    size_t pathLen = 0;
+    wchar_t* initialDir = NULL;
     BOOL result = FALSE;
 
     if (dialogError) *dialogError = 0;
     if (!selectedPath || selectedCch == 0) return FALSE;
     selectedPath[0] = L'\0';
 
-    /* PATH_CAP is large (32K WCHARs); keep this buffer off the stack. */
+    /* Keep large path buffers off the stack. */
     fileBuffer = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
         (size_t)PATH_CAP * sizeof(wchar_t));
-    if (!fileBuffer) {
+    initialDir = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        (size_t)PATH_CAP * sizeof(wchar_t));
+    if (!fileBuffer || !initialDir) {
         if (dialogError) *dialogError = ERROR_NOT_ENOUGH_MEMORY;
-        return FALSE;
+        goto cleanup;
     }
-    ZeroMemory(&ofn, sizeof(ofn));
 
-    /* A complete path in lpstrFile takes precedence over the dialog's
-       remembered folder. Do not also set lpstrInitialDir. */
-    if (currentPath && currentPath[0]) {
-        pathLen = wcsnlen_s(currentPath, PATH_CAP);
-        if (pathLen > 0 && pathLen < PATH_CAP) {
-            if (FAILED(StringCchCopyW(fileBuffer, PATH_CAP, currentPath)))
-                fileBuffer[0] = L'\0';
+    /* Never pass a stale or invalid SignTool path to the common dialog.
+       A valid current path is used only to choose its containing folder. */
+    if (currentPath && currentPath[0] && path_is_signtool(currentPath)) {
+        if (SUCCEEDED(StringCchCopyW(initialDir, PATH_CAP, currentPath))) {
+            wchar_t* slash = wcsrchr(initialDir, L'\\');
+            if (slash) {
+                if (slash == initialDir + 2 && initialDir[1] == L':')
+                    slash[1] = L'\0';
+                else
+                    *slash = L'\0';
+            }
+            else {
+                initialDir[0] = L'\0';
+            }
         }
     }
-    if (!fileBuffer[0])
-        StringCchCopyW(fileBuffer, PATH_CAP, L"signtool.exe");
 
+    /* When the saved path is missing or invalid, start in the SDK's usual
+       installation area instead of letting the dialog reuse a broken path. */
+    if (!initialDir[0]) {
+        DWORD n = GetEnvironmentVariableW(L"ProgramFiles(x86)", initialDir,
+            (DWORD)PATH_CAP);
+        if (n > 0 && n < PATH_CAP) {
+            if (FAILED(StringCchCatW(initialDir, PATH_CAP, L"\\Windows Kits\\10\\bin")))
+                initialDir[0] = L'\0';
+        }
+    }
+    if (!initialDir[0])
+        StringCchCopyW(initialDir, PATH_CAP, L"C:\\");
+
+    StringCchCopyW(fileBuffer, PATH_CAP, L"signtool.exe");
+    ZeroMemory(&ofn, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
     ofn.lpstrFilter = L"SignTool executable (signtool.exe)\0signtool.exe\0Executable files (*.exe)\0*.exe\0All files (*.*)\0*.*\0";
     ofn.lpstrFile = fileBuffer;
     ofn.nMaxFile = PATH_CAP;
-    ofn.lpstrInitialDir = NULL;
+    ofn.lpstrInitialDir = initialDir;
     ofn.lpstrTitle = L"Select Windows SDK SignTool";
     ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST |
         OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
 
     if (!GetOpenFileNameW(&ofn)) {
-        DWORD err = CommDlgExtendedError();
-        if (dialogError) *dialogError = err;
-        goto cleanup; /* err == 0 means the user cancelled. */
+        if (dialogError) *dialogError = CommDlgExtendedError();
+        goto cleanup;
     }
 
     if (FAILED(StringCchCopyW(selectedPath, selectedCch, fileBuffer))) {
@@ -2777,7 +2797,8 @@ static BOOL browse_for_signtool(HWND owner, const wchar_t* currentPath,
     result = TRUE;
 
 cleanup:
-    HeapFree(GetProcessHeap(), 0, fileBuffer);
+    if (initialDir) HeapFree(GetProcessHeap(), 0, initialDir);
+    if (fileBuffer) HeapFree(GetProcessHeap(), 0, fileBuffer);
     return result;
 }
 
@@ -3223,7 +3244,7 @@ static BOOL is_signing_source_available(void)
        providers. A configured certificate alone does not mean its device or
        cloud session is currently available. */
     if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0,
-            KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
+        KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
         registry_read_string(key, L"CertificateSHA1_Physical",
             physicalThumbprint, ARRAY_COUNT(physicalThumbprint));
         registry_read_string(key, L"CertificateSHA1_SimplySign",
@@ -3619,7 +3640,7 @@ static void process(BOOL verify_only)
             process_name_running(L"SimplySignDesktop.exe") ||
             process_name_running(L"SimplySign.Desktop.exe");
         if (!cloudRunning || !get_certificate_provider_info(cert, cloudProvider,
-                ARRAY_COUNT(cloudProvider), &cloudKeyAvailable, &cloudKeyStatus, &cloudIsCng) ||
+            ARRAY_COUNT(cloudProvider), &cloudKeyAvailable, &cloudKeyStatus, &cloudIsCng) ||
             !text_contains_simplysign(cloudProvider) || !cloudKeyAvailable) {
             status(!cloudRunning ?
                 L"Signing stopped: SimplySign Desktop is not running. Start it and complete sign-in before retrying." :
@@ -3977,9 +3998,9 @@ static void process(BOOL verify_only)
                     result_file_name(g_files[remaining]));
                 append_result(report, reportCap, &used, cancelledLine);
                 if (!log_result(L"Sign + verify", g_files[remaining],
-                        L"Not performed", L"Not performed",
-                        L"Cloud signing batch stopped", 
-                        L"The previous cloud-signing attempt failed or SimplySign authentication was cancelled; remaining files were not attempted."))
+                    L"Not performed", L"Not performed",
+                    L"Cloud signing batch stopped",
+                    L"The previous cloud-signing attempt failed or SimplySign authentication was cancelled; remaining files were not attempted."))
                     ++logFailedCount;
                 PostMessageW(g_hwnd, WM_APP_FILE_RESULT, (WPARAM)remaining, 0);
             }
