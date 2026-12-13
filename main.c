@@ -1420,6 +1420,7 @@ static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD*
 
     ULONGLONG startTick = GetTickCount64();
     ULONGLONG lastCloudCheckTick = 0;
+    ULONGLONG lastCloudKeyCheckTick = 0;
     ULONGLONG loginDialogClosedTick = 0;
     BOOL loginDialogSeen = FALSE;
     BOOL processDone = FALSE;
@@ -1469,16 +1470,20 @@ static BOOL run_signtool(const wchar_t* args, wchar_t* out, DWORD outcap, DWORD*
                treat this as Cancel/failed authentication and stop this child. */
             if (loginDialogSeen && loginDialogClosedTick != 0 &&
                 nowTick - loginDialogClosedTick >= 1200 &&
-                !simplysign_cloud_key_available()) {
-                TerminateProcess(pi.hProcess, ERROR_CANCELLED);
-                WaitForSingleObject(pi.hProcess, INFINITE);
-                *code = ERROR_CANCELLED;
-                if (wcslen(out) + 112 < outcap)
-                    wcscat_s(out, outcap, L"\r\nSimplySign authentication was cancelled or failed. The signing batch was stopped.");
-                CloseHandle(rd);
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
-                return FALSE;
+                (lastCloudKeyCheckTick == 0 ||
+                 nowTick - lastCloudKeyCheckTick >= 1000)) {
+                lastCloudKeyCheckTick = nowTick;
+                if (!simplysign_cloud_key_available()) {
+                    TerminateProcess(pi.hProcess, ERROR_CANCELLED);
+                    WaitForSingleObject(pi.hProcess, INFINITE);
+                    *code = ERROR_CANCELLED;
+                    if (wcslen(out) + 112 < outcap)
+                        wcscat_s(out, outcap, L"\r\nSimplySign authentication was cancelled or failed. The signing batch was stopped.");
+                    CloseHandle(rd);
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                    return FALSE;
+                }
             }
             if ((lastCloudCheckTick == 0 || nowTick - lastCloudCheckTick >= 1000)) {
                 lastCloudCheckTick = nowTick;
