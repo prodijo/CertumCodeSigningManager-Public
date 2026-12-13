@@ -19,6 +19,15 @@ A native Windows desktop application for Authenticode signing and signature veri
 - [Documentation and GitHub Readiness Audit](DOCUMENTATION_AUDIT.md) – repository review findings and publication checklist.
 - [Changelog](CHANGELOG.md) – development history.
 
+## Downloads
+
+Pre-built Windows binaries and source packages will be
+available in the [GitHub Releases](../../releases) section.
+
+- **Windows x64:** Pre-built application package.
+- **Source code:** Visual Studio C project and related resources.
+
+See the User Guide for installation, configuration, and usage instructions.
 ## Features
 
 - Sign and verify supported Windows binary formats using Microsoft SignTool.
