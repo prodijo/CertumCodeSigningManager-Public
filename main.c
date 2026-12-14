@@ -438,14 +438,35 @@ static BOOL find_signtool_in_sdk_root_arch(const wchar_t* root, const wchar_t* a
 
 static BOOL find_signtool_in_sdk_root(const wchar_t* root, wchar_t* result, size_t cch)
 {
+    static wchar_t normalizedRoot[PATH_CAP];
+    size_t rootLength;
+
+    if (!root || !root[0] || !result || cch == 0)
+        return FALSE;
+
+    /* Remove trailing separators before appending SDK subdirectories.
+       KitsRoot10 commonly already ends with a backslash. */
+    if (FAILED(StringCchCopyW(normalizedRoot, ARRAY_COUNT(normalizedRoot), root)))
+        return FALSE;
+
+    rootLength = wcslen(normalizedRoot);
+    while (rootLength > 0 &&
+        (normalizedRoot[rootLength - 1] == L'\\' || normalizedRoot[rootLength - 1] == L'/'))
+    {
+        normalizedRoot[--rootLength] = L'\0';
+    }
+
+    if (rootLength == 0)
+        return FALSE;
+
     /* Prefer x86 SignTool for this application's supported signing workflow.
        Fall back to x64 only when no valid x86 copy is installed. */
-    if (find_signtool_in_sdk_root_arch(root, L"x86", result, cch)) return TRUE;
-    if (find_signtool_in_sdk_root_arch(root, L"x64", result, cch)) return TRUE;
+    if (find_signtool_in_sdk_root_arch(normalizedRoot, L"x86", result, cch)) return TRUE;
+    if (find_signtool_in_sdk_root_arch(normalizedRoot, L"x64", result, cch)) return TRUE;
 
     static wchar_t candidate[PATH_CAP];
     if (SUCCEEDED(StringCchPrintfW(candidate, ARRAY_COUNT(candidate),
-        L"%ls\\bin\\x86\\signtool.exe", root)) &&
+        L"%ls\\bin\\x86\\signtool.exe", normalizedRoot)) &&
         try_signtool_candidate(candidate, result, cch)) return TRUE;
     return FALSE;
 }
