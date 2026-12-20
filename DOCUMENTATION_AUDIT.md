@@ -1,51 +1,52 @@
 # Documentation and GitHub Readiness Audit
 
-**Reviewed source package:** `CertumCodeSigningManager-1.1.6-Status-Area-Layout.zip`  
-**Review date:** 2026-12-12  
-**Scope:** source inventory, Visual Studio project configuration, documentation consistency, repository hygiene, and obvious secret/personal-data patterns. This is not a Windows build, penetration test, or certification of signing behavior.
+**Reviewed source package:** Certum Code Signing Manager 1.1.7-dev working files supplied on 2026-12-20  
+**Review date:** 2026-12-20  
+**Scope:** Documentation consistency and development-change coverage. This is not a Windows build, penetration test, or certification of signing behavior.
 
 ## Summary
 
-The package contains the native Win32 C source, Visual Studio solution/project, resource script, application icon, MIT license, README, changelog, user guide, testing plan, and security policy. The application version is consistently `1.1.6` in the C source and user-facing documentation. The project is configured for x64 Debug and Release using the `v145` toolset and static CRT linkage.
+The supplied working files include the native Win32 C source, Visual Studio resource script, README, changelog, user guide, testing plan, and security policy. The C source reports application version `1.1.7`; the resource script reports FileVersion and ProductVersion `1.1.7.0`. The documentation has been updated to identify the work as `1.1.7-dev` and to describe the recent provider-diagnostic, input-validation, settings-persistence, and UI changes.
 
-The current source includes certificate-validity pre-checking before signing, separate Authenticode/signing-identity result classifications, and two status rows below the action buttons. The exact package still requires a Windows rebuild and runtime validation.
+The project remains a development build. After the heap-allocation stack-usage change, the user reported successful Debug x64 and Release x64 Rebuilds. The previous MSVC C6262 warning no longer appeared in the Debug build. The user also reported successful physical-card EXE signing and post-sign Verify, and successful SimplySign Cloud signing and verification after that change. In a later test round on the modified source, the user additionally reported a three-file batch test, exercising both SimplySign Cloud and the physical Certum card, testing one working and one intentionally incorrect timestamp URL, and confirming that the invalid-URL warning appeared. Visual Studio Code Analysis was also run with no findings reported. These are user-reported results; this audit did not independently execute them.
+
+## 1.1.7-dev documentation coverage
+
+- README: development version/status, provider diagnostics, input validation, and security notes.
+- User Guide: CardManager diagnostic scope, PIN-required warning interpretation, and invalid persisted settings behavior.
+- Testing Plan: registry tampering/restart tests, malformed input tests, CardManager install/refresh behavior, provider separation, row coloring, PIN prompts, and log rotation.
+- Security Policy: trust-boundary validation, registry values treated as untrusted input, safe settings persistence, and log privacy.
+- Changelog: summary of the 1.1.7-dev changes and outstanding validation.
 
 ## Findings and publication checks
 
-### Required before treating this as a release
+1. Debug x64 and Release x64 Rebuilds after the stack-usage change are reported successful; C6262 is reported resolved in the Debug build. Review any remaining compiler warnings in the final source.
+2. Physical-card and SimplySign Cloud signing/verification are reported successful. The later three-file, provider, timestamp-success, and invalid-timestamp-warning tests are also reported complete on the modified source. Run the remaining tests in `TESTING.md`, especially Auto Detect, invalid registry values, session expiry, file-in-use notification, and Refresh after installing CardManager while the application is open.
+3. Confirm that SimplySign mode is not blocked by missing proCertum CardManager and that physical-card mode does require the middleware.
+4. Confirm the Technical Details highlighting colors only the intended text ranges after refresh and resizing.
+5. Confirm both logs rotate independently and enforce the configured retention/aggregate limits by testing actual log growth.
+6. Retain Certum's written response with project records. It confirms no general restriction on use of Code Signing certificates in customer environments and recommends SignTool or JarSigner, but it does not explicitly address a third-party application launching SignTool after a user-initiated action.
+7. Review the final Git staging area for real signing logs, local paths, certificate details, screenshots, private keys, and credentials.
 
-1. Rebuild the exact source package in Visual Studio using Debug x64 and Release x64.
-2. Run the tests in `TESTING.md`, including expired/not-yet-valid certificates, result classification, Auto Detect, provider status updates, and compact-window layout.
-3. Retain Certum's written response with project records. It confirms that Certum does not restrict customers' use of Code Signing certificates in their own environments and recommends SignTool or JarSigner, but it does not explicitly address launching SignTool from a third-party application after a user-initiated action. Keep this distinction clear; technical success is not policy approval.
-4. Review the final Git staging area for real signing logs, local paths, certificate details, screenshots, private keys, and credentials.
+## Repository/privacy notes
 
-### Repository/privacy notes
+- Confirm that public maintainer attribution is intentional before pushing.
+- Do not publish screenshots that expose real certificate thumbprints, local user paths, or other identifying information.
+- Inspect `git status` and the staged diff before every push; ignore rules do not remove files already tracked.
 
-5. `README.md`, `LICENSE`, and the About dialog contain the maintainer's full name. Confirm that this is intended public attribution before pushing.
-6. The supplied application screenshot displays a certificate SHA-1 thumbprint and depicts an earlier UI layout. It is not referenced by the README. Do not publish it as a current screenshot; replace it with a current, redacted image if a screenshot is desired.
-7. `.gitignore` excludes common build output, user-specific Visual Studio files, logs, certificate/private-key formats, and temporary exports. Still inspect `git status` and the staged diff before every push; ignore rules do not remove files already tracked.
+## Updated validation status
 
-### Build configuration
-
-8. `CertumCodeSigningManager.sln` defines Debug x64 and Release x64 only.
-9. `CertumCodeSigningManager.vcxproj` uses `PlatformToolset` `v145`, C17, Unicode, and static CRT settings (`MultiThreadedDebug` for Debug and `MultiThreaded` for Release). Build on a Visual Studio installation that provides this toolset.
-10. `CertumCodeSigningManager1.rc` is the resource script referenced by the project. The zero-byte `CertumCodeSigningManager.rc` is not referenced and is unnecessary.
-
-## Checks performed on the supplied package
-
-- ZIP inventory inspected; source, project, resource, and documentation files are present.
-- `.gitignore` reviewed for build output, user settings, logs, and signing material exclusions.
-- Source searched for common private-key headers, credential assignments, and obvious embedded SHA-1 values; no such source matches were found.
-- No `.pfx`, `.p12`, `.pem`, `.key`, `.cer`, `.crt`, `.log`, `.pdb`, `.exe`, `.dll`, `.user`, or `.aps` files were present in the package inventory.
-- `APP_VERSION` is `1.1.6`; the project resource version is `1.1.6.0`.
-- The empty unreferenced resource file and unused `.gitkeep` marker are excluded from the cleaned publication package.
+- Visual Studio Code Analysis: user reports no findings.
+- Three-file batch test: user reports completed on the modified source.
+- Provider paths: user reports testing both SimplySign Cloud and the physical Certum card.
+- Timestamp handling: user reports one working URL and one incorrect URL tested; the expected warning appeared for the incorrect URL. The warning text was then corrected to say `http://` only, and the user confirms testing was performed with the modified source.
+- These reports do not establish that every checklist item in `TESTING.md` has passed. Remaining cases are listed there and should stay open until individually tested.
 
 ## Not verified
 
-- No MSVC build was run in this environment.
-- No application startup or UI/DPI test was run on Windows.
-- No SignTool, timestamp service, physical smart card, or SimplySign Desktop operation was run.
-- No exhaustive static analysis, dependency audit, malware scan, or cryptographic review was performed.
-- No Git commit, push, pull request, or merge was performed.
+- The Debug x64 and Release x64 rebuilds and physical-card/SimplySign tests are user-reported results; this documentation update did not independently execute those tests.
+- CardManager installation-registration detection does not prove process/service health or successful private-key access.
+- No exhaustive static analysis, dependency audit, malware scan, penetration test, or cryptographic review was performed.
+- A documentation-consolidation commit was created and pushed to the development branch. The GitHub compare/PR preparation was reviewed; no merge to `master` has been performed.
 
-Use `TESTING.md` for the required Windows validation. Keep this package as a development/release-candidate branch until the outstanding checks are complete.
+Keep this package on the development branch until the outstanding checks are complete.

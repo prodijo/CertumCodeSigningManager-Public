@@ -62,6 +62,38 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Test an invalid SignTool path and invalid timestamp URL; confirm signing is stopped before the signing operation starts.
 - Confirm per-file result logs still contain signing and verification outcomes.
 
+## 5A. Input validation and persisted settings
+
+- Enter a valid 40-hex-character SHA-1 thumbprint; confirm it is accepted. Test supported separators and confirm normalization is consistent.
+- Paste source code, non-ASCII characters, invalid punctuation, too-short values, and overlong values into the SHA-1 field; confirm invalid input cannot be used for signing.
+- Test valid HTTP and HTTPS timestamp URLs, including a path and query string. Test malformed schemes, missing host names, invalid ports, whitespace, quotes, control characters, and malformed percent escapes; confirm invalid URLs are rejected.
+- Manually place invalid SHA-1 and timestamp values in the application's per-user registry settings, then restart the application. Confirm invalid persisted values are rejected and do not reach signing.
+- Confirm valid previously saved values remain available and invalid values are not written back. Confirm unrelated settings (for example SignTool path and window placement) are still saved when a certificate or timestamp field contains invalid text.
+- Attempt signing with invalid settings loaded from the registry; confirm the operation is blocked before SignTool or the PowerShell signing path is launched.
+
+## 5B. CardManager diagnostics and readiness
+
+- With Physical Card selected, test CardManager installed and not installed. Confirm the installation-registration row reports the observed state and missing CardManager is treated as a physical-card requirement.
+- Install CardManager while the application is already running. Press Refresh and confirm Technical Details updates; confirm the main-window readiness state and Sign + Verify availability are recalculated without restarting the application.
+- Disconnect the reader and remove the card independently. Confirm only the corresponding reader/card rows are marked unavailable.
+- Select SimplySign (Cloud) with CardManager absent. Confirm CardManager absence is not reported as a missing SimplySign requirement and does not block cloud signing.
+- In Auto Detect, test physical-card, SimplySign-only, both-available, and neither-available states. Confirm the correct source requirements are applied and no stale readiness state remains after Refresh.
+- Confirm the CardManager diagnostic means installation registration detected; do not treat it as proof that the service/process or card middleware is operational.
+
+## 5C. Technical Details row coloring and PIN warning
+
+- Confirm missing required component rows are highlighted without coloring adjacent rows or wrapped continuation text incorrectly.
+- Confirm the private-key PIN-required heading is orange while the explanatory text and status code remain black.
+- Resize the Technical Details window and refresh repeatedly; confirm coloring remains attached to the intended character range rather than line positions.
+- Confirm a silent private-key check failure alone does not disable signing when interactive provider access is available. Complete a physical-card signing test and record whether the expected PIN prompt appears.
+
+## 5D. Log size management
+
+- Generate enough technical and per-file log output to cross the configured active-log size threshold. Confirm each log rotates independently and the new active log is created.
+- Confirm month-boundary rotation, archive retention, and aggregate archive-size cleanup.
+- Confirm concurrent or rapid log writes do not corrupt the active log or archive set.
+- Record actual configured limits from the source; do not infer them from this checklist.
+
 ## 6. File-in-use user notification
 
 - Use a disposable test executable in a controlled test folder.
@@ -85,25 +117,38 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Rebuild **Debug x64** and **Release x64**.
 - Resolve compiler errors before runtime testing; review warnings separately.
 - Run the above tests on a Windows machine with the required Windows SDK, SignTool, smart-card middleware, and SimplySign Desktop installed.
+- Record Visual Studio Code Analysis separately from compiler warnings and runtime tests; a clean Code Analysis result does not replace the runtime checklist.
 
-## Current status (updated 2026-12-12)
+## Current status (updated 2026-12-20, after the latest message-text correction)
 
-The following end-to-end signing tests have been reported successful by the user on Windows:
+The following additional checks have now been reported by the user on the modified source:
 
-- SimplySign + EXE: signing and Authenticode verification passed; signer thumbprint matched the configured SimplySign certificate.
-- SimplySign + DLL: signing and verification passed.
-- Physical Certum card + EXE: signing and verification passed.
-- Physical Certum card + PowerShell `.ps1`: signing and verification passed.
+- Visual Studio Code Analysis was run and reported no findings.
+- A three-file signing/batch test was performed.
+- Both signing routes were exercised: SimplySign Cloud and the physical Certum card.
+- A working timestamp URL was tested successfully.
+- An intentionally incorrect timestamp URL was tested; the application displayed the expected validation warning.
+- The wording of that warning was corrected to state `http://` only, matching the production URL validator. The user reports that the tests were performed with this modified source.
 
-The following validation remains outstanding unless separately completed. The latest provider-status and Auto Detect changes require the additional tests in section 4A:
+These results are user-reported. The exact per-file results and whether every one of the three files was signed separately through each provider are not specified here, so no more detailed coverage is claimed.
+
+The following end-to-end signing tests and build checks had also been reported successful by the user on Windows:
+
+- **Debug x64 Rebuild after the stack-usage fix:** succeeded; the previous MSVC C6262 warning (76,220 bytes of stack) no longer appeared.
+- **Release x64 Rebuild:** succeeded.
+- **Physical Certum card + EXE after the stack-usage fix:** signing and post-sign Verify succeeded.
+- **SimplySign Cloud signing after the stack-usage fix:** signing and verification succeeded.
+- SimplySign + DLL: signing and verification passed in an earlier test.
+- Physical Certum card + PowerShell `.ps1`: signing and verification passed in an earlier test.
+
+The following validation remains outstanding unless separately completed. The latest provider-status and Auto Detect changes require the additional tests in section 4A. The newly reported batch/provider/timestamp tests do not by themselves complete these separate diagnostic and negative-test cases:
 
 - Auto Detect behavior with both certificate sources available, including confirmation of which certificate is selected.
-- Rebuild of the Certum Code Signing Manager application itself in both Debug x64 and Release x64 using this exact source package.
 - Windows runtime test of the file-in-use notification.
 - SimplySign session-expiry behavior and the remaining negative/preflight tests listed above.
 - If needed, obtain a separate clarification from Certum on whether launching the official SignTool from this third-party application after an explicit user action is covered by its recommended manual-signing procedure. The existing written response confirms no general restriction on use in customer environments but does not expressly answer this implementation detail.
 
-The DLL and EXE tests validate signing through the tested Windows environment. They do not replace the application rebuild and remaining regression checks. This environment did not run MSVC, SignTool, a physical smart card, or SimplySign Desktop.
+The reported Debug x64 and Release x64 rebuilds and the physical-card and SimplySign tests provide confirmation after the stack-usage change. They do not establish that every remaining diagnostic, Auto Detect, and negative test has passed. The assistant environment did not run MSVC, SignTool, a physical smart card, or SimplySign Desktop; the Windows results above were reported by the user.
 
 ### Signing certificate validity pre-check
 
@@ -111,3 +156,10 @@ The DLL and EXE tests validate signing through the tested Windows environment. T
 - Configure a certificate whose `NotBefore` date is in the future. Confirm that signing is stopped with **Certificate not yet valid**.
 - Configure a currently valid certificate and confirm that the existing signing workflow continues normally.
 - Confirm that Verify-only operations are not blocked by this signing-certificate pre-check.
+
+
+### 1.1.7-dev changes and validation status
+
+The 1.1.7-dev development work includes stricter SHA-1 and timestamp URL validation, validation of persisted settings, CardManager installation diagnostics, refreshed signing-readiness state, Technical Details row highlighting, clearer PIN-required guidance, and reduced stack usage. The user reports that both Debug x64 and Release x64 Rebuilds after the heap-allocation change succeeded. The previous Debug-build C6262 warning disappeared. Physical-card EXE signing plus Verify and SimplySign Cloud signing plus verification were also reported successful after that change.
+
+The remaining Auto Detect, file-in-use, session-expiry, and negative/preflight tests remain outstanding. See the status above and the individual checklist items; do not infer that every checklist item has passed.

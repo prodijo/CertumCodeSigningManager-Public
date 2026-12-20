@@ -8,8 +8,8 @@
 
 A native Windows desktop application for Authenticode signing and signature verification using code-signing certificates available to the current Windows user.
 
-**Version:** 1.1.6  
-**Status:** Release candidate; minor fixes and final validation may still be pending.
+**Version:** 1.1.7-dev  
+**Status:** Development build. Debug x64 and Release x64 Rebuilds have succeeded after the stack-usage fix. Physical-card EXE signing and post-sign Verify, and SimplySign Cloud signing and verification, have also been reported successful. The remaining regression tests are still pending.
 
 ## Documentation
 
@@ -21,13 +21,13 @@ A native Windows desktop application for Authenticode signing and signature veri
 
 ## Downloads
 
-Pre-built Windows binaries and source packages will be
-available in the [GitHub Releases](../../releases) section.
+Pre-built Windows binaries and source packages will be available in the [GitHub Releases](../../releases) section.
 
 - **Windows x64:** Pre-built application package.
 - **Source code:** Visual Studio C project and related resources.
 
 See the User Guide for installation, configuration, and usage instructions.
+
 ## Features
 
 - Sign and verify supported Windows binary formats using Microsoft SignTool.
@@ -36,8 +36,9 @@ See the User Guide for installation, configuration, and usage instructions.
 - Discover SignTool from installed Windows SDK versions or select it manually.
 - Configure a certificate SHA-1 thumbprint and timestamp service URL.
 - Select an expected certificate provider: Auto Detect, Physical Card, or SimplySign (Cloud).
-- Inspect certificate, smart-card reader, card-presence, and SimplySign component diagnostics.
-- Refresh technical diagnostics while the details window is open.
+- Inspect certificate, smart-card reader, card-presence, CardManager installation registration, and SimplySign component diagnostics.
+- Highlight missing or unavailable signing components in Technical Details; distinguish warnings from blocking requirements.
+- Refresh technical diagnostics and the main-window signing-readiness state.
 - Verify signatures after signing and check the signer thumbprint where supported.
 - Check certificate validity before signing; expired and not-yet-valid certificates are rejected before the signing tool is launched.
 - Distinguish a valid signature from a match with the configured certificate.
@@ -54,11 +55,11 @@ Process, DLL, and provider-registration checks are informational; successful sig
 
 For supported binary formats, the application launches the installed Microsoft SignTool after the user initiates the operation. Windows uses the CSP/KSP associated with the selected certificate. The application does not automate SimplySign OTP authentication or access authentication secrets.
 
-The SimplySign provider selector is a validation/preference check; it does not convert or migrate certificates between providers.
+The SimplySign provider selector is a validation/preference check. It does not convert or migrate certificates between providers.
 
 ### Certificate settings
 
-Certificate SHA-1 fingerprints are stored separately for Physical Card and SimplySign Cloud modes.
+Certificate SHA-1 fingerprints are stored separately for Physical Card and SimplySign Cloud modes. SHA-1 input and timestamp URLs are validated when entered, when settings are loaded, and before signing. Invalid values are rejected rather than being accepted from persisted settings.
 
 Existing installations using the legacy `CertificateSHA1` setting migrate that value to the currently selected certificate source on first startup.
 
@@ -98,7 +99,18 @@ The project currently specifies the Visual Studio `v145` platform toolset. Use a
 
 ## Testing and validation
 
-The application is a release candidate and has not been validated across all Windows versions, SDK releases, smart-card middleware, or certificate providers.
+The application is a development build. After the stack-usage fix, the user reported:
+
+- Successful Debug x64 Rebuild with the previous MSVC C6262 warning no longer present.
+- Successful Release x64 Rebuild.
+- Successful physical-card EXE signing and post-sign Verify.
+- Successful SimplySign Cloud signing and verification.
+
+The following validation remains outstanding:
+- Remaining Auto Detect and provider-diagnostic tests.
+- File-in-use notification tests.
+- SimplySign session-expiry tests.
+- Invalid registry-value and other negative/preflight tests.
 
 Before treating a build as production-ready:
 
@@ -112,6 +124,9 @@ Successful compilation alone does not establish that all signing providers and r
 
 ## Security
 
+- SHA-1 thumbprints and timestamp URLs are validated at the input, settings-load, and pre-sign boundaries. Invalid persisted values must not bypass validation.
+- Invalid certificate or timestamp settings must not be written back as valid settings; unrelated settings should still be saved.
+- A failed silent smart-card private-key check is diagnostic only when interactive provider access may still succeed; the card PIN may be requested during signing.
 - Never commit private keys, `.pfx`/`.p12` files, smart-card PINs, SimplySign passwords, authentication tokens, or signing credentials.
 - Do not publish real signing logs without checking them for personal paths and certificate details.
 - The certificate thumbprint identifies a certificate; it is not a private key. Avoid hard-coding personal certificate defaults.
