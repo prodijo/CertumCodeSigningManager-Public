@@ -75,14 +75,14 @@
 static HINSTANCE g_hinst;
 static HWND g_hwnd, g_tool, g_cert, g_ts, g_list, g_status, g_signStatus;
 static HWND g_certSource, g_certSourceStatus, g_certSourceLabel;
-static wchar_t g_certSourceDetails[2048] = L"Diagnostics have not been refreshed.";
+static wchar_t g_certSourceDetails[8192] = L"Diagnostics have not been refreshed.";
 static wchar_t g_files[MAX_FILES][PATH_CAP];
 static int g_count;
 static int g_fileResult[MAX_FILES]; /* 0=pending, 1=matching configured signer, 2=valid other signer, 3=valid identity unverified, -1=failed */
 static const wchar_t* DEFAULT_TOOL_PATH = L"";
 static const wchar_t* CERT_SHA1 = L"";
 static const wchar_t* TS_URL = L"http://timestamp.digicert.com";
-static const wchar_t* APP_VERSION = L"1.1.6";
+static const wchar_t* APP_VERSION = L"1.1.7";
 /* Certificate-source preference selects the expected Windows certificate
    provider for pre-sign validation. SignTool uses the CSP/KSP bound to the
    SHA-1-selected certificate; this setting does not migrate or replace it.
@@ -151,6 +151,7 @@ static void status(const wchar_t* s);
 static void update_configuration_status(void);
 static void update_action_buttons(void);
 static BOOL is_valid_http_url(const wchar_t* value);
+static BOOL is_valid_sha1_thumbprint(const wchar_t* value);
 
 static BOOL ensure_directory(const wchar_t* path)
 {
@@ -518,11 +519,19 @@ static const wchar_t* certificate_sha1_setting_name(int source)
 static BOOL read_certificate_sha1_for_source(HKEY key, int source,
     wchar_t* value, DWORD cch)
 {
-    if (registry_read_string(key, certificate_sha1_setting_name(source), value, cch))
+    /* Registry contents are untrusted input: validate before exposing them
+       to the UI or any certificate-selection path. */
+    if (registry_read_string(key, certificate_sha1_setting_name(source), value, cch) &&
+        is_valid_sha1_thumbprint(value))
         return TRUE;
-    /* Auto Detect retains the legacy shared setting. */
-    if (source == 0)
-        return registry_read_string(key, L"CertificateSHA1", value, cch);
+
+    value[0] = L'\0';
+    /* Auto Detect retains the legacy shared setting, but it is validated too. */
+    if (source == 0 && registry_read_string(key, L"CertificateSHA1", value, cch) &&
+        is_valid_sha1_thumbprint(value))
+        return TRUE;
+
+    value[0] = L'\0';
     return FALSE;
 }
 
@@ -548,8 +557,10 @@ static void load_settings(void)
             SetWindowTextW(g_tool, value);
         if (registry_read_string(key, L"SignToolPathMode", value, ARRAY_COUNT(value)))
             g_manualToolPath = (_wcsicmp(value, L"Manual") == 0);
-        if (registry_read_string(key, L"TimestampURL", value, ARRAY_COUNT(value)) && value[0])
+        if (registry_read_string(key, L"TimestampURL", value, ARRAY_COUNT(value)) &&
+            is_valid_http_url(value))
             SetWindowTextW(g_ts, value);
+        /* Invalid persisted URLs are ignored; the safe default remains active. */
         {
             DWORD source = 0;
             if (registry_read_dword(key, L"CertificateSource", &source) && source <= 2)
@@ -557,7 +568,8 @@ static void load_settings(void)
             if (g_certSource) SendMessageW(g_certSource, CB_SETCURSEL, (WPARAM)g_certificateSource, 0);
             if (!read_certificate_sha1_for_source(key, g_certificateSource, value, ARRAY_COUNT(value))) {
                 /* One-time migration: assign the legacy SHA-1 to the currently selected mode. */
-                if (registry_read_string(key, L"CertificateSHA1", value, ARRAY_COUNT(value)) && value[0]) {
+                if (registry_read_string(key, L"CertificateSHA1", value, ARRAY_COUNT(value)) &&
+                    is_valid_sha1_thumbprint(value)) {
                     const wchar_t* migratedName = certificate_sha1_setting_name(g_certificateSource);
                     RegSetValueExW(key, migratedName, 0, REG_SZ, (const BYTE*)value,
                         (DWORD)((wcslen(value) + 1) * sizeof(wchar_t)));
@@ -635,19 +647,28 @@ static BOOL save_settings(void)
     }
 
     GetWindowTextW(g_cert, value, (int)ARRAY_COUNT(value));
-    {
+    if (value[0] == L'\0' || is_valid_sha1_thumbprint(value)) {
         const wchar_t* activeName = certificate_sha1_setting_name(g_certificateSource);
         DWORD valueBytes = (DWORD)((wcslen(value) + 1) * sizeof(wchar_t));
         if (RegSetValueExW(key, activeName, 0, REG_SZ, (const BYTE*)value, valueBytes) != ERROR_SUCCESS)
             ok = FALSE;
-        /* Keep the legacy value synchronized for backward compatibility with older builds. */
+        /* Keep the legacy value synchronized for backward compatibility. */
         if (RegSetValueExW(key, L"CertificateSHA1", 0, REG_SZ, (const BYTE*)value, valueBytes) != ERROR_SUCCESS)
             ok = FALSE;
     }
+    else {
+        /* Reject malformed UI input without treating the settings save as a registry failure.
+           The previously persisted valid value is deliberately left unchanged. */
+    }
 
     GetWindowTextW(g_ts, value, (int)ARRAY_COUNT(value));
-    if (RegSetValueExW(key, L"TimestampURL", 0, REG_SZ, (const BYTE*)value,
-        (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+    if (value[0] == L'\0' || is_valid_http_url(value)) {
+        if (RegSetValueExW(key, L"TimestampURL", 0, REG_SZ, (const BYTE*)value,
+            (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+    }
+    else {
+        /* Reject malformed UI input silently; preserve the last valid registry value. */
+    }
     {
         DWORD source = (DWORD)g_certificateSource;
         if (RegSetValueExW(key, L"CertificateSource", 0, REG_DWORD,
@@ -822,8 +843,13 @@ static BOOL normalize_sha1(const wchar_t* input, wchar_t output[41])
     size_t n = 0;
     for (const wchar_t* p = input; *p; ++p) {
         if (*p == L' ' || *p == L':' || *p == L'-') continue;
-        if (!iswxdigit(*p) || n >= 40) return FALSE;
-        output[n++] = (wchar_t)towupper(*p);
+        /* SHA-1 thumbprints must contain ASCII hexadecimal characters only. */
+        if (!((*p >= L'0' && *p <= L'9') ||
+            (*p >= L'a' && *p <= L'f') ||
+            (*p >= L'A' && *p <= L'F')) || n >= 40)
+            return FALSE;
+        output[n++] = (*p >= L'a' && *p <= L'f') ?
+            (wchar_t)(*p - (L'a' - L'A')) : *p;
     }
     if (n != 40) return FALSE;
     output[40] = L'\0';
@@ -2018,10 +2044,12 @@ static BOOL select_auto_operation_certificate(wchar_t* thumbprint, size_t thumbC
         KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
         return TRUE;
 
-    registry_read_string(key, L"CertificateSHA1_Physical", physical,
-        ARRAY_COUNT(physical));
-    registry_read_string(key, L"CertificateSHA1_SimplySign", cloud,
-        ARRAY_COUNT(cloud));
+    if (!registry_read_string(key, L"CertificateSHA1_Physical", physical,
+        ARRAY_COUNT(physical)) || !is_valid_sha1_thumbprint(physical))
+        physical[0] = L'\0';
+    if (!registry_read_string(key, L"CertificateSHA1_SimplySign", cloud,
+        ARRAY_COUNT(cloud)) || !is_valid_sha1_thumbprint(cloud))
+        cloud[0] = L'\0';
     RegCloseKey(key);
 
     if (physical[0] && get_certificate_provider_info(physical, physicalProvider,
@@ -2282,6 +2310,54 @@ static void get_smartcard_reader_status(wchar_t* readerStatus, size_t readerStat
     SCardReleaseContext(context);
 }
 
+/* Detect proCertum CardManager from Windows uninstall registration.
+   This is an installation check only; it does not prove that the card middleware
+   is running or that the card certificate/private key is usable. */
+static BOOL is_procertum_cardmanager_name(const wchar_t* name)
+{
+    return name && name[0] &&
+        (wcsstr(name, L"proCertum CardManager") != NULL ||
+            wcsstr(name, L"ProCertum Card Manager") != NULL ||
+            wcsstr(name, L"proCertum Card Manager") != NULL);
+}
+
+static BOOL find_procertum_cardmanager_installation(void)
+{
+    static const wchar_t* uninstallPath =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    const REGSAM views[] = { KEY_WOW64_64KEY, KEY_WOW64_32KEY };
+    for (int v = 0; v < (int)ARRAY_COUNT(views); ++v) {
+        HKEY root = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, uninstallPath, 0,
+            KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE | views[v], &root) != ERROR_SUCCESS)
+            continue;
+        for (DWORD i = 0; ; ++i) {
+            wchar_t subkey[256];
+            DWORD cch = ARRAY_COUNT(subkey);
+            FILETIME ft;
+            LONG er = RegEnumKeyExW(root, i, subkey, &cch, NULL, NULL, NULL, &ft);
+            if (er == ERROR_NO_MORE_ITEMS) break;
+            if (er != ERROR_SUCCESS) continue;
+            HKEY item = NULL;
+            if (RegOpenKeyExW(root, subkey, 0, KEY_QUERY_VALUE, &item) == ERROR_SUCCESS) {
+                wchar_t displayName[512] = L"";
+                DWORD type = 0, cb = sizeof(displayName);
+                if (RegQueryValueExW(item, L"DisplayName", NULL, &type,
+                    (BYTE*)displayName, &cb) == ERROR_SUCCESS &&
+                    (type == REG_SZ || type == REG_EXPAND_SZ) &&
+                    is_procertum_cardmanager_name(displayName)) {
+                    RegCloseKey(item);
+                    RegCloseKey(root);
+                    return TRUE;
+                }
+                RegCloseKey(item);
+            }
+        }
+        RegCloseKey(root);
+    }
+    return FALSE;
+}
+
 static void refresh_certificate_source_status(void)
 {
     static wchar_t thumb[128];
@@ -2302,10 +2378,26 @@ static void refresh_certificate_source_status(void)
     BOOL simplySignProcess;
     BOOL certPresent;
     BOOL possibleSimplySignVirtualCard;
+    BOOL cardManagerInstalled;
+    BOOL signtoolAvailable = FALSE;
+    wchar_t* configuredSignTool = NULL;
     wchar_t keyState[192];
     const wchar_t* preference;
 
     GetWindowTextW(g_cert, thumb, (int)ARRAY_COUNT(thumb));
+    cardManagerInstalled = find_procertum_cardmanager_installation();
+
+    /* PATH_CAP is intentionally large for long Windows paths. Keep this
+       64-KiB temporary buffer off the UI thread's stack. */
+    configuredSignTool = (wchar_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        (SIZE_T)PATH_CAP * sizeof(wchar_t));
+    if (configuredSignTool) {
+        if (g_tool)
+            GetWindowTextW(g_tool, configuredSignTool, PATH_CAP);
+        signtoolAvailable = path_is_signtool(configuredSignTool);
+        HeapFree(GetProcessHeap(), 0, configuredSignTool);
+        configuredSignTool = NULL;
+    }
     certPresent = get_certificate_provider_info(thumb, provider,
         ARRAY_COUNT(provider), &privateKeyAvailable, &privateKeyStatus, &isCng);
     get_smartcard_reader_status(readerStatus, ARRAY_COUNT(readerStatus),
@@ -2348,7 +2440,7 @@ static void refresh_certificate_source_status(void)
     }
     else {
         swprintf_s(keyState, ARRAY_COUNT(keyState),
-            L"Silent open unavailable (status 0x%08lX); interactive access may still work",
+            L"PIN required during signing (silent access unavailable, status 0x%08lX); enter the smart-card PIN if prompted",
             privateKeyStatus);
     }
 
@@ -2358,13 +2450,20 @@ static void refresh_certificate_source_status(void)
         L"Certificate: %ls\r\n"
         L"Smart card reader: %ls\r\n"
         L"Smart card: %ls\r\n"
-        L"Private key (silent check): %ls\r\n"
+        L"Private key: %ls\r\n"
         L"Key provider: %ls\r\n"
         L"SimplySign Desktop: %ls\r\n"
         L"SimplySign KSP registration: %ls\r\n"
         L"SimplySign CSP registration: %ls\r\n"
-        L"SimplySign DLLs - PKCS: %ls | KSP: %ls | CSP: %ls\r\n\r\n"
-        L"Provider diagnostics are indicative only. They do not prove that a user is signed in, that a cloud key is reachable, or that signing will succeed.",
+        L"SimplySign DLLs - PKCS: %ls | KSP: %ls | CSP: %ls\r\n"
+        L"Microsoft SignTool: %ls\r\n"
+        L"proCertum CardManager: %ls (installation registration)\r\n\r\n"
+        L"Signing requirements\r\n"
+        L"Physical card: Microsoft SignTool + proCertum CardManager + card reader, inserted card and usable certificate.\r\n"
+        L"SimplySign Cloud: Microsoft SignTool + SimplySign Desktop, signed-in session and available cloud certificate.\r\n\r\n"
+        L"Current configuration summary\r\n"
+        L"%ls\r\n\r\n"
+        L"Provider diagnostics are indicative only. Installed components do not prove that a user is signed in, that a key is reachable, or that signing will succeed.",
         preference, certPresent ? L"Found" : L"Not found",
         readerStatus, cardStatus, keyState,
         certPresent ? provider : L"Unknown",
@@ -2373,10 +2472,24 @@ static void refresh_certificate_source_status(void)
         cspRegistered ? L"Registered" : L"Not registered",
         pkcsFound ? L"Found" : L"Not found",
         kspDllFound ? L"Found" : L"Not found",
-        cspDllFound ? L"Found" : L"Not found");
+        cspDllFound ? L"Found" : L"Not found",
+        signtoolAvailable ? L"Found and Microsoft-signed" : L"Missing or invalid path/signature",
+        cardManagerInstalled ? L"Detected" : L"Not detected",
+        g_certificateSource == 1
+        ? (cardManagerInstalled ? L"Physical-card middleware detected. Verify SignTool, reader, card and certificate before signing."
+            : L"MISSING: proCertum CardManager. Install it for physical-card signing; Microsoft SignTool is also required.")
+        : (g_certificateSource == 2
+            ? (!simplySignProcess
+                ? L"MISSING/RUNNING: SimplySign Desktop is not detected. Start it and sign in; Microsoft SignTool is also required."
+                : L"SimplySign Desktop process detected. Confirm sign-in and cloud-key availability; Microsoft SignTool is also required.")
+            : L"Auto Detect is selected. Requirements depend on the certificate source chosen for the signing operation."));
 
     if (g_certificateSource == 1) {
-        if (!certPresent) {
+        if (!cardManagerInstalled) {
+            StringCchCopyW(report, ARRAY_COUNT(report),
+                L"proCertum CardManager was not detected. It is required for physical-card signing. Install/start CardManager, then refresh Technical details. Microsoft SignTool is also required.");
+        }
+        else if (!certPresent) {
             StringCchCopyW(report, ARRAY_COUNT(report),
                 L"Physical Card is selected, but the configured certificate was not found. Check the certificate SHA-1 and Windows certificate store.");
         }
@@ -3227,11 +3340,13 @@ static BOOL signing_source_available_for_thumbprint(const wchar_t* thumbprint,
         return FALSE;
 
     if (text_contains_simplysign(provider))
-        /* A running SimplySign process is not proof of an authenticated cloud
-           session. Require a successful silent private-key open as well. */
+        /* SimplySign uses its own Desktop session and cloud key. CardManager
+           is deliberately NOT a requirement for this provider. */
         return simplySignAvailable && privateKeyAvailable;
 
-    return physicalCardAvailable;
+    /* A physical Certum card requires the card middleware as well as an
+       inserted card. A visible certificate/reader alone is insufficient. */
+    return physicalCardAvailable && find_procertum_cardmanager_installation();
 }
 
 static BOOL is_signing_source_available(void)
@@ -3261,15 +3376,30 @@ static BOOL is_signing_source_available(void)
             g_certificateSource == 2 && simplySignAvailable);
     }
 
-    /* Auto Detect has independent certificate thumbprints for the two
-       providers. A configured certificate alone does not mean its device or
+    /* Auto Detect must first evaluate the certificate currently displayed in
+       the SHA-1 field. Older configurations and a clean registry may contain
+       only the legacy CertificateSHA1 value; requiring the two newer
+       provider-specific values here would leave Sign disabled even when the
+       displayed physical-card certificate, card and CardManager are ready. */
+    GetWindowTextW(g_cert, thumbprint, (int)ARRAY_COUNT(thumbprint));
+    if (is_valid_sha1_thumbprint(thumbprint) &&
+        signing_source_available_for_thumbprint(thumbprint,
+            physicalCardAvailable, simplySignAvailable))
+        return TRUE;
+
+    /* Also retain support for separately configured provider certificates.
+       A configured certificate alone is not evidence that its device or
        cloud session is currently available. */
     if (RegOpenKeyExW(HKEY_CURRENT_USER, SETTINGS_KEY, 0,
         KEY_QUERY_VALUE, &key) == ERROR_SUCCESS) {
-        registry_read_string(key, L"CertificateSHA1_Physical",
-            physicalThumbprint, ARRAY_COUNT(physicalThumbprint));
-        registry_read_string(key, L"CertificateSHA1_SimplySign",
-            cloudThumbprint, ARRAY_COUNT(cloudThumbprint));
+        if (!registry_read_string(key, L"CertificateSHA1_Physical",
+            physicalThumbprint, ARRAY_COUNT(physicalThumbprint)) ||
+            !is_valid_sha1_thumbprint(physicalThumbprint))
+            physicalThumbprint[0] = L'\0';
+        if (!registry_read_string(key, L"CertificateSHA1_SimplySign",
+            cloudThumbprint, ARRAY_COUNT(cloudThumbprint)) ||
+            !is_valid_sha1_thumbprint(cloudThumbprint))
+            cloudThumbprint[0] = L'\0';
         RegCloseKey(key);
     }
 
@@ -3417,17 +3547,70 @@ static BOOL is_valid_http_url(const wchar_t* value)
     else if (_wcsnicmp(value, L"https://", 8) == 0) authority = value + 8;
     else return FALSE;
 
-    if (!authority[0] || authority[0] == L'/' || authority[0] == L'?' || authority[0] == L'#')
-        return FALSE;
-    const wchar_t* hostEnd = authority;
-    while (*hostEnd && *hostEnd != L'/' && *hostEnd != L'?' && *hostEnd != L'#') {
-        if (*hostEnd <= 0x20 || *hostEnd == L'"' || *hostEnd == L'<' || *hostEnd == L'>' || *hostEnd == L'\\')
-            return FALSE;
-        ++hostEnd;
+    /* Reject controls, whitespace, non-ASCII and command-line metacharacters. */
+    for (const wchar_t* p = value; *p; ++p) {
+        if (*p <= 0x20 || *p > 0x7e || *p == L'"' || *p == L'<' ||
+            *p == L'>' || *p == L'\\' || *p == L'|' || *p == L'^' ||
+            *p == L'`' || *p == L'{' || *p == L'}') return FALSE;
     }
-    if (hostEnd == authority || authority[0] == L':') return FALSE;
-    for (const wchar_t* pUrl = value; *pUrl; ++pUrl)
-        if (*pUrl < 0x20 || *pUrl == L'"' || *pUrl == L'<' || *pUrl == L'>') return FALSE;
+    if (!authority[0] || authority[0] == L'/' || authority[0] == L'?' ||
+        authority[0] == L'#' || authority[0] == L'@') return FALSE;
+
+    const wchar_t* authorityEnd = authority;
+    while (*authorityEnd && *authorityEnd != L'/' && *authorityEnd != L'?' &&
+        *authorityEnd != L'#') ++authorityEnd;
+    if (authorityEnd == authority) return FALSE;
+    for (const wchar_t* p = authority; p < authorityEnd; ++p)
+        if (*p == L'@') return FALSE; /* no user-info in timestamp URLs */
+
+    const wchar_t* hostEnd = authorityEnd;
+    const wchar_t* portStart = NULL;
+    if (*authority == L'[') {
+        const wchar_t* close = NULL;
+        for (const wchar_t* p = authority + 1; p < authorityEnd; ++p)
+            if (*p == L']') { close = p; break; }
+        if (!close || close == authority + 1) return FALSE;
+        for (const wchar_t* p = authority + 1; p < close; ++p)
+            if (!((*p >= L'0' && *p <= L'9') || (*p >= L'a' && *p <= L'f') ||
+                (*p >= L'A' && *p <= L'F') || *p == L':' || *p == L'.')) return FALSE;
+        hostEnd = close + 1;
+        if (hostEnd < authorityEnd) {
+            if (*hostEnd != L':') return FALSE;
+            portStart = hostEnd + 1;
+        }
+    }
+    else {
+        const wchar_t* colon = NULL;
+        for (const wchar_t* p = authority; p < authorityEnd; ++p) {
+            if (*p == L':') { if (colon) return FALSE; colon = p; }
+        }
+        hostEnd = colon ? colon : authorityEnd;
+        if (colon) portStart = colon + 1;
+        if (hostEnd == authority || *authority == L'.' || *(hostEnd - 1) == L'.') return FALSE;
+        for (const wchar_t* p = authority; p < hostEnd; ++p)
+            if (!((*p >= L'0' && *p <= L'9') || (*p >= L'a' && *p <= L'z') ||
+                (*p >= L'A' && *p <= L'Z') || *p == L'.' || *p == L'-')) return FALSE;
+    }
+    if (portStart) {
+        unsigned long port = 0;
+        if (portStart >= authorityEnd) return FALSE;
+        for (const wchar_t* p = portStart; p < authorityEnd; ++p) {
+            if (*p < L'0' || *p > L'9') return FALSE;
+            port = port * 10 + (unsigned long)(*p - L'0');
+            if (port > 65535) return FALSE;
+        }
+        if (port == 0) return FALSE;
+    }
+    /* Validate path/query/fragment and percent escapes. */
+    for (const wchar_t* p = authorityEnd; *p; ++p) {
+        if (*p == L'%') {
+            if (!p[1] || !p[2] || !iswxdigit(p[1]) || !iswxdigit(p[2])) return FALSE;
+            p += 2;
+            continue;
+        }
+        if (!((*p >= L'0' && *p <= L'9') || (*p >= L'a' && *p <= L'z') ||
+            (*p >= L'A' && *p <= L'Z') || wcschr(L"-._~:/?#[]@!$&'()*+,;=", *p))) return FALSE;
+    }
     return TRUE;
 }
 
@@ -3647,6 +3830,29 @@ static void process(BOOL verify_only)
         status(L"Signing cancelled: select a certificate source to continue.");
         return;
     }
+
+    /* Final provider-specific gate immediately before signing preflight.
+       This is intentionally evaluated in the worker, not trusted from the
+       cached button state. SimplySign must never be blocked by CardManager. */
+    if (!verify_only &&
+        (g_certificateSource == 1 ||
+            (g_certificateSource == 0 && g_autoOperationSource == 1))) {
+        wchar_t readerStatus[128] = L"";
+        wchar_t cardStatus[128] = L"";
+        BOOL cardManagerInstalled = find_procertum_cardmanager_installation();
+        get_smartcard_reader_status(readerStatus, ARRAY_COUNT(readerStatus),
+            cardStatus, ARRAY_COUNT(cardStatus));
+        if (!cardManagerInstalled || wcscmp(cardStatus, L"Card detected") != 0) {
+            MessageBoxW(g_hwnd,
+                !cardManagerInstalled ?
+                L"Physical-card signing cannot start because proCertum CardManager was not detected. Install CardManager, then refresh Technical details and retry. SimplySign Cloud does not require CardManager." :
+                L"Physical-card signing cannot start because no inserted smart card was detected. Insert the Certum card and retry. SimplySign Cloud does not require CardManager.",
+                L"Physical card is not ready", MB_OK | MB_ICONWARNING);
+            status(L"Signing stopped before SignTool was started: physical-card requirements are not met.");
+            return;
+        }
+    }
+
     if (is_valid_sha1_thumbprint(cert)) {
         wchar_t normalized[41];
         if (normalize_sha1(cert, normalized)) wcscpy_s(cert, ARRAY_COUNT(cert), normalized);
@@ -4235,14 +4441,247 @@ static void layout(HWND h) {
 static HWND g_techText = NULL;
 static BOOL g_techWindowRunning = FALSE;
 
+/* Color one complete Rich Edit line, not every occurrence of its status word.
+   The range is obtained from the control after SetWindowText, so Rich Edit's
+   CR/LF normalization cannot shift the selection onto an adjacent row. */
+static void tech_color_line_containing(HWND edit, const wchar_t* marker, COLORREF color)
+{
+    FINDTEXTEXW findText;
+    CHARRANGE selection;
+    CHARFORMAT2W format;
+    LONG found;
+    LONG line;
+    LONG lineStart;
+    LONG lineLength;
+
+    if (!edit || !marker || !*marker) return;
+
+    ZeroMemory(&findText, sizeof(findText));
+    findText.chrg.cpMin = 0;
+    findText.chrg.cpMax = -1;
+    findText.lpstrText = (wchar_t*)marker;
+    found = (LONG)SendMessageW(edit, EM_FINDTEXTEXW, (WPARAM)FR_DOWN,
+        (LPARAM)&findText);
+    if (found < 0) return;
+
+    line = (LONG)SendMessageW(edit, EM_LINEFROMCHAR, (WPARAM)found, 0);
+    lineStart = (LONG)SendMessageW(edit, EM_LINEINDEX, (WPARAM)line, 0);
+    if (lineStart < 0) return;
+    lineLength = (LONG)SendMessageW(edit, EM_LINELENGTH, (WPARAM)lineStart, 0);
+    if (lineLength <= 0) return;
+
+    selection.cpMin = lineStart;
+    selection.cpMax = lineStart + lineLength;
+    SendMessageW(edit, EM_EXSETSEL, 0, (LPARAM)&selection);
+
+    ZeroMemory(&format, sizeof(format));
+    format.cbSize = sizeof(format);
+    format.dwMask = CFM_COLOR | CFM_BOLD;
+    format.dwEffects = CFE_BOLD;
+    format.crTextColor = color;
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&format);
+}
+
+/* Color only the exact matching text range. Unlike line-based coloring, this
+   remains precise when Rich Edit wraps the explanatory text onto extra lines. */
+static void tech_color_exact_text(HWND edit, const wchar_t* text, COLORREF color, BOOL bold)
+{
+    FINDTEXTEXW findText;
+    CHARRANGE selection;
+    CHARFORMAT2W format;
+    LONG found;
+    LONG textLength;
+
+    if (!edit || !text || !*text) return;
+
+    ZeroMemory(&findText, sizeof(findText));
+    findText.chrg.cpMin = 0;
+    findText.chrg.cpMax = -1;
+    findText.lpstrText = (wchar_t*)text;
+    found = (LONG)SendMessageW(edit, EM_FINDTEXTEXW, (WPARAM)FR_DOWN,
+        (LPARAM)&findText);
+    if (found < 0) return;
+
+    textLength = (LONG)wcslen(text);
+    selection.cpMin = found;
+    selection.cpMax = found + textLength;
+    SendMessageW(edit, EM_EXSETSEL, 0, (LPARAM)&selection);
+
+    ZeroMemory(&format, sizeof(format));
+    format.cbSize = sizeof(format);
+    format.dwMask = CFM_COLOR | CFM_BOLD;
+    format.dwEffects = bold ? CFE_BOLD : 0;
+    format.crTextColor = color;
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&format);
+}
+
+static void apply_technical_detail_colors(HWND edit)
+{
+    COLORREF missing = RGB(190, 0, 0);
+    COLORREF warning = RGB(190, 105, 0);
+    COLORREF good = RGB(0, 120, 45);
+    CHARRANGE allText;
+    CHARFORMAT2W baseFormat;
+    CHARRANGE caret;
+
+    if (!edit || !g_richEditModule) return;
+
+    /* Reset the complete document first. This guarantees that the explanatory
+       tail of a wrapped warning remains black after every Refresh operation. */
+    allText.cpMin = 0;
+    allText.cpMax = -1;
+    SendMessageW(edit, EM_EXSETSEL, 0, (LPARAM)&allText);
+    ZeroMemory(&baseFormat, sizeof(baseFormat));
+    baseFormat.cbSize = sizeof(baseFormat);
+    baseFormat.dwMask = CFM_COLOR | CFM_BOLD;
+    baseFormat.dwEffects = 0;
+    baseFormat.crTextColor = RGB(0, 0, 0);
+    SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&baseFormat);
+
+    /* Common requirements: these are relevant in both signing modes. */
+    if (wcsstr(g_certSourceDetails, L"Microsoft SignTool: Missing or invalid") != NULL)
+        tech_color_line_containing(edit, L"Microsoft SignTool:", missing);
+    else
+        tech_color_line_containing(edit, L"Microsoft SignTool:", good);
+
+    if (g_certificateSource == 1) {
+        /* Physical-card mode: CardManager, certificate, reader and card matter.
+           SimplySign rows are informational and deliberately remain neutral. */
+        if (wcsstr(g_certSourceDetails, L"proCertum CardManager: Not detected") != NULL)
+            tech_color_line_containing(edit, L"proCertum CardManager:", missing);
+        else
+            tech_color_line_containing(edit, L"proCertum CardManager:", good);
+
+        if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
+            tech_color_line_containing(edit, L"Certificate:", missing);
+        else
+            tech_color_line_containing(edit, L"Certificate:", good);
+
+        if (wcsstr(g_certSourceDetails, L"Smart card reader: No reader detected") != NULL)
+            tech_color_line_containing(edit, L"Smart card reader:", missing);
+        else if (wcsstr(g_certSourceDetails, L"Smart card reader: Reader enumeration failed") != NULL)
+            tech_color_line_containing(edit, L"Smart card reader:", warning);
+        else
+            tech_color_line_containing(edit, L"Smart card reader:", good);
+
+        if (wcsstr(g_certSourceDetails, L"Smart card: No card inserted") != NULL)
+            tech_color_line_containing(edit, L"Smart card:", missing);
+        else if (wcsstr(g_certSourceDetails, L"Smart card: Could not determine") != NULL)
+            tech_color_line_containing(edit, L"Smart card:", warning);
+        else
+            tech_color_line_containing(edit, L"Smart card:", good);
+    }
+    else if (g_certificateSource == 2) {
+        /* Cloud mode: CardManager and physical reader/card rows are irrelevant. */
+        if (wcsstr(g_certSourceDetails, L"SimplySign Desktop: Not detected") != NULL)
+            tech_color_line_containing(edit, L"SimplySign Desktop:", missing);
+        else
+            tech_color_line_containing(edit, L"SimplySign Desktop:", good);
+
+        if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
+            tech_color_line_containing(edit, L"Certificate:", missing);
+        else
+            tech_color_line_containing(edit, L"Certificate:", good);
+    }
+    else {
+        /* Auto Detect: color only the source supported by the live evidence.
+           A detected card + Microsoft Smart Card KSP identifies a physical-card
+           candidate; in that case CardManager is a required component and its
+           missing row must be red. Do not flag SimplySign as missing when a
+           physical card is already detected. */
+           /* The certificate may still identify the physical-card provider when
+              the reader/card has been unplugged. Do not require a currently
+              inserted card to classify the source: otherwise Auto Detect leaves
+              missing reader/card rows neutral precisely when they need attention. */
+        BOOL physicalCardCandidate =
+            wcsstr(g_certSourceDetails,
+                L"Key provider: Microsoft Smart Card Key Storage Provider") != NULL;
+        BOOL simplySignCandidate =
+            wcsstr(g_certSourceDetails, L"Key provider:") != NULL &&
+            (wcsstr(g_certSourceDetails, L"Key provider: SimplySign") != NULL ||
+                (wcsstr(g_certSourceDetails, L"Smart card: No card inserted") != NULL &&
+                    wcsstr(g_certSourceDetails, L"SimplySign Desktop: Detected") != NULL));
+
+        if (physicalCardCandidate) {
+            if (wcsstr(g_certSourceDetails, L"proCertum CardManager: Not detected") != NULL)
+                tech_color_line_containing(edit, L"proCertum CardManager:", missing);
+            else
+                tech_color_line_containing(edit, L"proCertum CardManager:", good);
+
+            if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
+                tech_color_line_containing(edit, L"Certificate:", missing);
+            else
+                tech_color_line_containing(edit, L"Certificate:", good);
+            if (wcsstr(g_certSourceDetails,
+                L"Smart card reader: No reader detected") != NULL)
+                tech_color_line_containing(edit, L"Smart card reader:", missing);
+            else if (wcsstr(g_certSourceDetails,
+                L"Smart card reader: Reader enumeration failed") != NULL)
+                tech_color_line_containing(edit, L"Smart card reader:", warning);
+            else
+                tech_color_line_containing(edit, L"Smart card reader:", good);
+
+            if (wcsstr(g_certSourceDetails,
+                L"Smart card: No card inserted") != NULL ||
+                wcsstr(g_certSourceDetails,
+                    L"Smart card: Not available (no reader)") != NULL)
+                tech_color_line_containing(edit, L"Smart card:", missing);
+            else if (wcsstr(g_certSourceDetails,
+                L"Smart card: Could not determine") != NULL)
+                tech_color_line_containing(edit, L"Smart card:", warning);
+            else
+                tech_color_line_containing(edit, L"Smart card:", good);
+        }
+        else if (simplySignCandidate) {
+            if (wcsstr(g_certSourceDetails, L"SimplySign Desktop: Not detected") != NULL)
+                tech_color_line_containing(edit, L"SimplySign Desktop:", missing);
+            else
+                tech_color_line_containing(edit, L"SimplySign Desktop:", good);
+            if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
+                tech_color_line_containing(edit, L"Certificate:", missing);
+            else
+                tech_color_line_containing(edit, L"Certificate:", good);
+        }
+    }
+
+    /* Highlight only the short actionable headline. The status code and
+       explanatory text that follow it deliberately remain black. */
+    if (wcsstr(g_certSourceDetails, L"Private key: PIN required during signing") != NULL)
+        tech_color_exact_text(edit, L"Private key: PIN required during signing", warning, TRUE);
+
+    if (wcsstr(g_certSourceDetails, L"MISSING:") != NULL ||
+        wcsstr(g_certSourceDetails, L"MISSING/RUNNING:") != NULL) {
+        tech_color_line_containing(edit, L"MISSING:", missing);
+        tech_color_line_containing(edit, L"MISSING/RUNNING:", missing);
+    }
+
+    /* Leave the caret at the start; do not leave a colored row selected. */
+    caret.cpMin = 0;
+    caret.cpMax = 0;
+    SendMessageW(edit, EM_EXSETSEL, 0, (LPARAM)&caret);
+}
+
+static void technical_details_set_text(void)
+{
+    if (!g_techText) return;
+    SetWindowTextW(g_techText, g_certSourceDetails);
+    if (g_richEditModule)
+        apply_technical_detail_colors(g_techText);
+}
+
 static LRESULT CALLBACK technical_details_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
     case WM_CREATE:
-        g_techText = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", g_certSourceDetails,
+        if (!g_richEditModule)
+            g_richEditModule = LoadLibraryW(L"Msftedit.dll");
+        g_techText = CreateWindowExW(WS_EX_CLIENTEDGE,
+            g_richEditModule ? L"RICHEDIT50W" : L"EDIT", g_certSourceDetails,
             WS_CHILD | WS_VISIBLE | ES_LEFT | ES_MULTILINE | ES_READONLY |
             ES_AUTOVSCROLL | WS_VSCROLL,
             16, 16, 590, 270, h, (HMENU)(INT_PTR)ID_TECH_TEXT, g_hinst, NULL);
+        if (g_richEditModule)
+            apply_technical_detail_colors(g_techText);
         CreateWindowExW(0, L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             430, 302, 82, 28, h, (HMENU)(INT_PTR)ID_TECH_REFRESH, g_hinst, NULL);
         CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
@@ -4262,7 +4701,11 @@ static LRESULT CALLBACK technical_details_proc(HWND h, UINT m, WPARAM wp, LPARAM
         switch (LOWORD(wp)) {
         case ID_TECH_REFRESH:
             refresh_certificate_source_status();
-            if (g_techText) SetWindowTextW(g_techText, g_certSourceDetails);
+            technical_details_set_text();
+            /* Refresh the main-window signing readiness as well. The
+               diagnostics view and the Sign button must use the same fresh
+               provider/card/middleware state after an install or card change. */
+            request_signing_source_check();
             return 0;
         case ID_TECH_CLOSE:
             DestroyWindow(h);
@@ -4287,6 +4730,10 @@ static void show_technical_details(HWND owner)
     HWND window;
     MSG msg;
     BOOL wasEnabled;
+
+    /* Load Rich Edit before creating the window so individual rows can be colored. */
+    if (!g_richEditModule)
+        g_richEditModule = LoadLibraryW(L"Msftedit.dll");
 
     /* Always collect fresh data before opening the window. */
     refresh_certificate_source_status();
@@ -4526,9 +4973,12 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         g_tool = ctl(h, L"EDIT", DEFAULT_TOOL_PATH, WS_BORDER | ES_AUTOHSCROLL, 150, 18, 700, 24, ID_TOOL);
         ctl(h, L"STATIC", L"Certificate SHA-1:", 0, 20, 57, 120, 22, -1);
         g_cert = ctl(h, L"EDIT", CERT_SHA1, WS_BORDER | ES_AUTOHSCROLL, 150, 55, 700, 24, ID_CERT);
+        /* 40 hexadecimal digits plus accepted separators. */
+        if (g_cert) SendMessageW(g_cert, EM_SETLIMITTEXT, 59, 0);
         ctl(h, L"BUTTON", L"Check...", BS_PUSHBUTTON, 0, 54, 90, 26, ID_CERTCHECK);
         ctl(h, L"STATIC", L"Timestamp URL:", 0, 20, 94, 120, 22, -1);
         g_ts = ctl(h, L"EDIT", TS_URL, WS_BORDER | ES_AUTOHSCROLL, 150, 92, 700, 24, ID_TS);
+        if (g_ts) SendMessageW(g_ts, EM_SETLIMITTEXT, 511, 0);
         ctl(h, L"BUTTON", L"Browse...", BS_PUSHBUTTON, 0, 17, 85, 26, ID_BROWSE);
         g_certSourceLabel = ctl(h, L"STATIC", L"Expected provider:", 0, 20, 126, 125, 22, -1);
         g_certSource = ctl(h, L"COMBOBOX", L"", WS_BORDER | CBS_DROPDOWNLIST | WS_VSCROLL, 150, 122, 180, 120, ID_CERT_SOURCE);
@@ -4593,6 +5043,9 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
                 /* Persist the current field under the old mode before switching. */
                 save_settings();
                 g_certificateSource = selectedSource;
+                /* Do not reuse readiness cached for the previously selected
+                   provider. The new provider must pass its own preflight. */
+                InterlockedExchange(&g_cachedSigningSourceAvailable, 0);
                 load_certificate_sha1_for_source(g_certificateSource);
                 save_settings();
                 update_configuration_status();

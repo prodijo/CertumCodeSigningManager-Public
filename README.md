@@ -8,8 +8,8 @@
 
 A native Windows desktop application for Authenticode signing and signature verification using code-signing certificates available to the current Windows user.
 
-**Version:** 1.1.6  
-**Status:** Release candidate; minor fixes and final validation may still be pending.
+**Version:** 1.1.7-dev  
+**Status:** Development build; Windows rebuild and regression validation of this exact revision are still required.
 
 ## Documentation
 
@@ -36,8 +36,9 @@ See the User Guide for installation, configuration, and usage instructions.
 - Discover SignTool from installed Windows SDK versions or select it manually.
 - Configure a certificate SHA-1 thumbprint and timestamp service URL.
 - Select an expected certificate provider: Auto Detect, Physical Card, or SimplySign (Cloud).
-- Inspect certificate, smart-card reader, card-presence, and SimplySign component diagnostics.
-- Refresh technical diagnostics while the details window is open.
+- Inspect certificate, smart-card reader, card-presence, CardManager installation registration, and SimplySign component diagnostics.
+- Highlight missing or unavailable signing components in Technical Details; distinguish warnings from blocking requirements.
+- Refresh technical diagnostics and the main-window signing-readiness state.
 - Verify signatures after signing and check the signer thumbprint where supported.
 - Check certificate validity before signing; expired and not-yet-valid certificates are rejected before the signing tool is launched.
 - Distinguish a valid signature from a match with the configured certificate.
@@ -58,7 +59,7 @@ The SimplySign provider selector is a validation/preference check; it does not c
 
 ### Certificate settings
 
-Certificate SHA-1 fingerprints are stored separately for Physical Card and SimplySign Cloud modes.
+Certificate SHA-1 fingerprints are stored separately for Physical Card and SimplySign Cloud modes. SHA-1 input and timestamp URLs are validated when entered, when settings are loaded, and before signing. Invalid values are rejected rather than being accepted from persisted settings.
 
 Existing installations using the legacy `CertificateSHA1` setting migrate that value to the currently selected certificate source on first startup.
 
@@ -111,6 +112,10 @@ Before treating a build as production-ready:
 Successful compilation alone does not establish that all signing providers and runtime environments work correctly.
 
 ## Security
+
+- SHA-1 thumbprints and timestamp URLs are validated at the input, settings-load, and pre-sign boundaries. Invalid persisted values must not bypass validation.
+- Invalid certificate or timestamp settings must not be written back as valid settings; unrelated settings should still be saved.
+- A failed silent smart-card private-key check is diagnostic only when interactive provider access may still succeed; the card PIN may be requested during signing.
 
 - Never commit private keys, `.pfx`/`.p12` files, smart-card PINs, SimplySign passwords, authentication tokens, or signing credentials.
 - Do not publish real signing logs without checking them for personal paths and certificate details.

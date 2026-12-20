@@ -62,6 +62,38 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Test an invalid SignTool path and invalid timestamp URL; confirm signing is stopped before the signing operation starts.
 - Confirm per-file result logs still contain signing and verification outcomes.
 
+## 5A. Input validation and persisted settings
+
+- Enter a valid 40-hex-character SHA-1 thumbprint; confirm it is accepted. Test supported separators and confirm normalization is consistent.
+- Paste source code, non-ASCII characters, invalid punctuation, too-short values, and overlong values into the SHA-1 field; confirm invalid input cannot be used for signing.
+- Test valid HTTP and HTTPS timestamp URLs, including a path and query string. Test malformed schemes, missing host names, invalid ports, whitespace, quotes, control characters, and malformed percent escapes; confirm invalid URLs are rejected.
+- Manually place invalid SHA-1 and timestamp values in the application's per-user registry settings, then restart the application. Confirm invalid persisted values are rejected and do not reach signing.
+- Confirm valid previously saved values remain available and invalid values are not written back. Confirm unrelated settings (for example SignTool path and window placement) are still saved when a certificate or timestamp field contains invalid text.
+- Attempt signing with invalid settings loaded from the registry; confirm the operation is blocked before SignTool or the PowerShell signing path is launched.
+
+## 5B. CardManager diagnostics and readiness
+
+- With Physical Card selected, test CardManager installed and not installed. Confirm the installation-registration row reports the observed state and missing CardManager is treated as a physical-card requirement.
+- Install CardManager while the application is already running. Press Refresh and confirm Technical Details updates; confirm the main-window readiness state and Sign + Verify availability are recalculated without restarting the application.
+- Disconnect the reader and remove the card independently. Confirm only the corresponding reader/card rows are marked unavailable.
+- Select SimplySign (Cloud) with CardManager absent. Confirm CardManager absence is not reported as a missing SimplySign requirement and does not block cloud signing.
+- In Auto Detect, test physical-card, SimplySign-only, both-available, and neither-available states. Confirm the correct source requirements are applied and no stale readiness state remains after Refresh.
+- Confirm the CardManager diagnostic means installation registration detected; do not treat it as proof that the service/process or card middleware is operational.
+
+## 5C. Technical Details row coloring and PIN warning
+
+- Confirm missing required component rows are highlighted without coloring adjacent rows or wrapped continuation text incorrectly.
+- Confirm the private-key PIN-required heading is orange while the explanatory text and status code remain black.
+- Resize the Technical Details window and refresh repeatedly; confirm coloring remains attached to the intended character range rather than line positions.
+- Confirm a silent private-key check failure alone does not disable signing when interactive provider access is available. Complete a physical-card signing test and record whether the expected PIN prompt appears.
+
+## 5D. Log size management
+
+- Generate enough technical and per-file log output to cross the configured active-log size threshold. Confirm each log rotates independently and the new active log is created.
+- Confirm month-boundary rotation, archive retention, and aggregate archive-size cleanup.
+- Confirm concurrent or rapid log writes do not corrupt the active log or archive set.
+- Record actual configured limits from the source; do not infer them from this checklist.
+
 ## 6. File-in-use user notification
 
 - Use a disposable test executable in a controlled test folder.
@@ -86,7 +118,7 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Resolve compiler errors before runtime testing; review warnings separately.
 - Run the above tests on a Windows machine with the required Windows SDK, SignTool, smart-card middleware, and SimplySign Desktop installed.
 
-## Current status (updated 2026-12-12)
+## Current status (updated 2026-12-20)
 
 The following end-to-end signing tests have been reported successful by the user on Windows:
 
@@ -111,3 +143,10 @@ The DLL and EXE tests validate signing through the tested Windows environment. T
 - Configure a certificate whose `NotBefore` date is in the future. Confirm that signing is stopped with **Certificate not yet valid**.
 - Configure a currently valid certificate and confirm that the existing signing workflow continues normally.
 - Confirm that Verify-only operations are not blocked by this signing-certificate pre-check.
+
+
+### 1.1.7-dev changes awaiting validation
+
+The 1.1.7-dev development work includes stricter SHA-1 and timestamp URL validation, validation of persisted settings, CardManager installation diagnostics, refreshed signing-readiness state, Technical Details row highlighting, and clearer PIN-required guidance. The source also received a stack-usage reduction change after MSVC reported warning C6262. The earlier Debug x64 rebuild succeeded but reported C6262; the stack-usage change itself still requires a fresh Debug x64 and Release x64 rebuild.
+
+Do not mark these new checks as passed until they have been run against the exact final 1.1.7-dev source and resource files. In particular, test physical-card signing and SimplySign Cloud separately.

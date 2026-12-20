@@ -1,6 +1,6 @@
 # Certum Code Signing Manager – User Guide
 
-**Version:** 1.1.6  
+**Version:** 1.1.7-dev  
 **Platform:** Windows 10 / Windows 11 (x64)
 
 This guide describes the main workflow for signing and verifying files with a Certum code-signing certificate available to the current Windows user. The application is a front end for Windows certificate providers and Microsoft's SignTool; it does not contain or export your private key.
@@ -91,9 +91,11 @@ Always inspect a script's contents before signing it. A signature is not a secur
 
 ## 8. Technical details and logs
 
-Open **Technical details** to inspect certificate presence, provider information, reader/card state, SimplySign component detection, and private-key diagnostic results. Use **Refresh** to request a fresh diagnostic snapshot.
+Open **Technical details** to inspect certificate presence, provider information, reader/card state, proCertum CardManager installation registration, SimplySign component detection, SignTool validation, and private-key diagnostic results. Missing required components are highlighted separately from informational or warning conditions. Use **Refresh** to request a fresh diagnostic snapshot and update the main-window readiness state.
 
-The SimplySign process indicator only confirms that a recognized SimplySign Desktop process is running. It cannot confirm authentication or cloud-key availability. A silent private-key check may fail even when an interactive signing operation can still succeed, for example when a PIN or provider interaction is required.
+The SimplySign process indicator only confirms that a recognized SimplySign Desktop process is running. It cannot confirm authentication or cloud-key availability. A silent private-key check may fail even when an interactive signing operation can still succeed, for example when a PIN or provider interaction is required. The diagnostic may state that the PIN is required during signing. This is a warning, not by itself proof that signing is unavailable. Complete the Windows/card PIN prompt if one appears.
+
+The application validates the certificate SHA-1 thumbprint and timestamp URL when entered, when settings are loaded, and again before signing. Invalid values loaded from the registry are rejected; they must not bypass the same validation applied to interactive input. A rejected invalid value should not prevent unrelated valid settings from being saved.
 
 The application writes technical and per-file result logs. Before sharing logs publicly, review them for Windows user names, local file paths, certificate thumbprints, organization details, and other identifying information. Never share PINs, OTPs, passwords, authentication tokens, or private-key files.
 
@@ -103,6 +105,8 @@ The application writes technical and per-file result logs. Before sharing logs p
 |---|---|
 | Certificate not found | Confirm the SHA-1 thumbprint and that the certificate is in Current User\Personal. Check the selected provider's saved thumbprint. |
 | Physical reader not detected | Reconnect the reader, check Device Manager and the smart-card service, and verify the card middleware/driver. |
+| proCertum CardManager not detected | Install/start proCertum CardManager as required by the physical-card setup, then use Refresh. The diagnostic detects installation registration; it does not prove that the middleware is functioning. |
+| PIN/private key silent check warning | A silent key-open check can be unavailable even when interactive signing works. Continue only if the expected Windows/card PIN prompt appears and the provider completes the operation. |
 | Card detected but signing fails | Confirm the correct certificate is selected and complete any PIN/provider prompt. Check the technical log for the Windows/provider status. |
 | SimplySign Desktop not detected | Start SimplySign Desktop. Confirm the expected process is running. |
 | SimplySign Desktop detected but signing fails | Detection does not prove sign-in or cloud-key access. Sign in again, check the certificate in Current User\Personal, confirm its SHA-1/provider, and retry. |
