@@ -11,7 +11,6 @@ Please report suspected security vulnerabilities privately to the maintainer. Do
 - A certificate visible in the Windows Personal certificate store does not guarantee that its private key is currently accessible.
 - SimplySign process and component detection is diagnostic only. Confirm cloud signing with an active account and a successful signing operation.
 
-
 ## Input and settings validation
 
 - Validate certificate SHA-1 thumbprints and timestamp service URLs at every trust boundary: interactive input, settings loaded from the per-user registry, and immediately before signing.

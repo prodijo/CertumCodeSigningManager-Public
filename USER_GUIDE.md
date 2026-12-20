@@ -6,7 +6,7 @@
 This guide describes the main workflow for signing and verifying files with a Certum code-signing certificate available to the current Windows user. The application is a front end for Windows certificate providers and Microsoft's SignTool; it does not contain or export your private key.
 
 > **Release-candidate status:** Complete the Windows build and runtime validation checklist for this exact source revision before using the application for production signing.
-> **Validation update:** The user has reported a successful Debug x64 rebuild after the stack-usage fix, plus successful physical-card EXE signing/verification and SimplySign Cloud signing/verification after that change. Release x64 and remaining regression checks are still pending; see `TESTING.md`.
+> **Validation update:** The user has reported successful Debug x64 and Release x64 rebuilds after the stack-usage fix, plus successful physical-card EXE signing/verification and SimplySign Cloud signing/verification after that change. Remaining regression checks are still pending; see `TESTING.md`.
 
 ## 1. What you need
 

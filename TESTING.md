@@ -123,6 +123,7 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 The following end-to-end signing tests and build checks have been reported successful by the user on Windows:
 
 - **Debug x64 Rebuild after the stack-usage fix:** succeeded; the previous MSVC C6262 warning (76,220 bytes of stack) no longer appeared.
+- **Release x64 Rebuild:** succeeded.
 - **Physical Certum card + EXE after the stack-usage fix:** signing and post-sign Verify succeeded.
 - **SimplySign Cloud signing after the stack-usage fix:** signing and verification succeeded.
 - SimplySign + DLL: signing and verification passed in an earlier test.
@@ -130,13 +131,12 @@ The following end-to-end signing tests and build checks have been reported succe
 
 The following validation remains outstanding unless separately completed. The latest provider-status and Auto Detect changes require the additional tests in section 4A:
 
-- Rebuild of the exact final source in **Release x64**.
 - Auto Detect behavior with both certificate sources available, including confirmation of which certificate is selected.
 - Windows runtime test of the file-in-use notification.
 - SimplySign session-expiry behavior and the remaining negative/preflight tests listed above.
 - If needed, obtain a separate clarification from Certum on whether launching the official SignTool from this third-party application after an explicit user action is covered by its recommended manual-signing procedure. The existing written response confirms no general restriction on use in customer environments but does not expressly answer this implementation detail.
 
-The reported Debug x64 rebuild and the physical-card and SimplySign tests provide confirmation after the stack-usage change. They do not establish that Release x64 or every remaining diagnostic, Auto Detect, and negative test has passed. The assistant environment did not run MSVC, SignTool, a physical smart card, or SimplySign Desktop; the Windows results above were reported by the user.
+The reported Debug x64 and Release x64 rebuilds and the physical-card and SimplySign tests provide confirmation after the stack-usage change. They do not establish that every remaining diagnostic, Auto Detect, and negative test has passed. The assistant environment did not run MSVC, SignTool, a physical smart card, or SimplySign Desktop; the Windows results above were reported by the user.
 
 ### Signing certificate validity pre-check
 
@@ -148,6 +148,6 @@ The reported Debug x64 rebuild and the physical-card and SimplySign tests provid
 
 ### 1.1.7-dev changes and validation status
 
-The 1.1.7-dev development work includes stricter SHA-1 and timestamp URL validation, validation of persisted settings, CardManager installation diagnostics, refreshed signing-readiness state, Technical Details row highlighting, clearer PIN-required guidance, and reduced stack usage. The user reports that the Debug x64 Rebuild after the heap-allocation change succeeded and the previous C6262 warning disappeared. Physical-card EXE signing plus Verify and SimplySign Cloud signing plus verification were also reported successful after that change.
+The 1.1.7-dev development work includes stricter SHA-1 and timestamp URL validation, validation of persisted settings, CardManager installation diagnostics, refreshed signing-readiness state, Technical Details row highlighting, clearer PIN-required guidance, and reduced stack usage. The user reports that both Debug x64 and Release x64 Rebuilds after the heap-allocation change succeeded. The previous Debug-build C6262 warning disappeared. Physical-card EXE signing plus Verify and SimplySign Cloud signing plus verification were also reported successful after that change.
 
-Release x64 rebuild and the remaining Auto Detect, file-in-use, session-expiry, and negative/preflight tests remain outstanding. See the status above and the individual checklist items; do not infer that every checklist item has passed.
+The remaining Auto Detect, file-in-use, session-expiry, and negative/preflight tests remain outstanding. See the status above and the individual checklist items; do not infer that every checklist item has passed.

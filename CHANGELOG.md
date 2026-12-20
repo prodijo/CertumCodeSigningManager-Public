@@ -10,9 +10,10 @@
 - Refined Technical Details highlighting so only the intended warning heading is emphasized while its explanatory text and status code remain unhighlighted.
 - Tightened SHA-1 thumbprint and timestamp URL validation, including validation of settings loaded from the per-user registry and a final pre-sign check.
 - Changed settings-save handling so rejected invalid certificate/timestamp text does not cause a misleading generic close-time warning, while genuine registry write failures remain reportable.
-- Reduced stack usage in the function previously reported by MSVC warning C6262 by moving the large temporary SignTool-path buffer to heap allocation. The user subsequently reported that Debug x64 Rebuild succeeded and C6262 disappeared; physical-card EXE signing/Verify and SimplySign Cloud signing/verification also succeeded after this change.
+- Reduced stack usage in the function previously reported by MSVC warning C6262 by moving the large temporary SignTool-path buffer to heap allocation.
 - Updated application version metadata to 1.1.7 / 1.1.7.0.
-- Debug x64 Rebuild and physical-card/SimplySign signing tests were subsequently reported successful after the stack-usage change. Release x64 Rebuild and the remaining Auto Detect, file-in-use, session-expiry, and negative/preflight tests remain outstanding.
+- After the stack-usage change, the user reported successful Debug x64 and Release x64 Rebuilds. The previous Debug-build MSVC C6262 warning no longer appeared. Physical-card EXE signing and post-sign Verify, as well as SimplySign Cloud signing and verification, were also reported successful after this change.
+- The remaining Auto Detect, file-in-use, session-expiry, and negative/preflight tests remain outstanding.
 
 ## 1.1.6 (release candidate – signing validation and UI refinement)
 
@@ -44,7 +45,7 @@
 - Clarify the result reason for `.ps1` signing skipped in SimplySign mode; no PowerShell Authenticode signing is attempted in that mode.
 - No version number change. Windows rebuild and runtime tests are required.
 
-## 1.1.6-dev
+## 1.1.6-dev (file-in-use diagnostics and Certum clarification)
 
 - Added a user-facing warning when SignTool output indicates that a file is in use or locked by another process.
 - The warning identifies the first affected file (or reports the affected-file count), explains what to close/wait for, and directs users to check the file signature before retrying.
@@ -60,6 +61,13 @@
 - Kept the physical-card signing path and existing SignTool invocation unchanged.
 - Windows rebuild and runtime validation are still required.
 
+## 1.1.4-dev (preliminary)
+
+- Added a pre-sign diagnostic block to the technical log with certificate source, SHA-1, Windows provider, key type, silent private-key access status, SignTool path validation, and timestamp URL.
+- Clarified SimplySign provider mismatch guidance without broadening the provider acceptance rule.
+- Added a Windows validation checklist covering physical-card regression, SimplySign, Auto Detect, preflight checks, logging, and build configurations.
+- No changes to the SignTool command line, physical-card signing path, or SimplySign provider acceptance criteria.
+- Windows build and runtime validation remain pending.
 
 ## 1.1.3-dev
 
@@ -72,11 +80,3 @@
 - Continued development of PowerShell Authenticode signing and verification.
 
 This is a development version. SimplySign cloud signing requires end-to-end validation with an active SimplySign account and client.
-
-## 1.1.4-dev (preliminary)
-
-- Added a pre-sign diagnostic block to the technical log with certificate source, SHA-1, Windows provider, key type, silent private-key access status, SignTool path validation, and timestamp URL.
-- Clarified SimplySign provider mismatch guidance without broadening the provider acceptance rule.
-- Added a Windows validation checklist covering physical-card regression, SimplySign, Auto Detect, preflight checks, logging, and build configurations.
-- No changes to the SignTool command line, physical-card signing path, or SimplySign provider acceptance criteria.
-- Windows build and runtime validation remain pending.

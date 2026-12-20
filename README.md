@@ -9,7 +9,7 @@
 A native Windows desktop application for Authenticode signing and signature verification using code-signing certificates available to the current Windows user.
 
 **Version:** 1.1.7-dev  
-**Status:** Development build; Windows rebuild and regression validation of this exact revision are still required.
+**Status:** Development build. Debug x64 and Release x64 Rebuilds have succeeded after the stack-usage fix. Physical-card EXE signing and post-sign Verify, and SimplySign Cloud signing and verification, have also been reported successful. The remaining regression tests are still pending.
 
 ## Documentation
 
@@ -21,13 +21,13 @@ A native Windows desktop application for Authenticode signing and signature veri
 
 ## Downloads
 
-Pre-built Windows binaries and source packages will be
-available in the [GitHub Releases](../../releases) section.
+Pre-built Windows binaries and source packages will be available in the [GitHub Releases](../../releases) section.
 
 - **Windows x64:** Pre-built application package.
 - **Source code:** Visual Studio C project and related resources.
 
 See the User Guide for installation, configuration, and usage instructions.
+
 ## Features
 
 - Sign and verify supported Windows binary formats using Microsoft SignTool.
@@ -55,7 +55,7 @@ Process, DLL, and provider-registration checks are informational; successful sig
 
 For supported binary formats, the application launches the installed Microsoft SignTool after the user initiates the operation. Windows uses the CSP/KSP associated with the selected certificate. The application does not automate SimplySign OTP authentication or access authentication secrets.
 
-The SimplySign provider selector is a validation/preference check; it does not convert or migrate certificates between providers.
+The SimplySign provider selector is a validation/preference check. It does not convert or migrate certificates between providers.
 
 ### Certificate settings
 
@@ -99,7 +99,18 @@ The project currently specifies the Visual Studio `v145` platform toolset. Use a
 
 ## Testing and validation
 
-The application is a development/release-candidate build. Debug x64 rebuild after the stack-usage fix, physical-card EXE signing/verification, and SimplySign Cloud signing/verification have been reported successful by the user. Release x64 and the remaining provider/negative tests are still pending. The application has not been validated across all Windows versions, SDK releases, smart-card middleware, or certificate providers.
+The application is a development build. After the stack-usage fix, the user reported:
+
+- Successful Debug x64 Rebuild with the previous MSVC C6262 warning no longer present.
+- Successful Release x64 Rebuild.
+- Successful physical-card EXE signing and post-sign Verify.
+- Successful SimplySign Cloud signing and verification.
+
+The following validation remains outstanding:
+- Remaining Auto Detect and provider-diagnostic tests.
+- File-in-use notification tests.
+- SimplySign session-expiry tests.
+- Invalid registry-value and other negative/preflight tests.
 
 Before treating a build as production-ready:
 
@@ -116,7 +127,6 @@ Successful compilation alone does not establish that all signing providers and r
 - SHA-1 thumbprints and timestamp URLs are validated at the input, settings-load, and pre-sign boundaries. Invalid persisted values must not bypass validation.
 - Invalid certificate or timestamp settings must not be written back as valid settings; unrelated settings should still be saved.
 - A failed silent smart-card private-key check is diagnostic only when interactive provider access may still succeed; the card PIN may be requested during signing.
-
 - Never commit private keys, `.pfx`/`.p12` files, smart-card PINs, SimplySign passwords, authentication tokens, or signing credentials.
 - Do not publish real signing logs without checking them for personal paths and certificate details.
 - The certificate thumbprint identifies a certificate; it is not a private key. Avoid hard-coding personal certificate defaults.
