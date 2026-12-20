@@ -99,7 +99,7 @@ The project currently specifies the Visual Studio `v145` platform toolset. Use a
 
 ## Testing and validation
 
-The application is a release candidate and has not been validated across all Windows versions, SDK releases, smart-card middleware, or certificate providers.
+The application is a development/release-candidate build. Debug x64 rebuild after the stack-usage fix, physical-card EXE signing/verification, and SimplySign Cloud signing/verification have been reported successful by the user. Release x64 and the remaining provider/negative tests are still pending. The application has not been validated across all Windows versions, SDK releases, smart-card middleware, or certificate providers.
 
 Before treating a build as production-ready:
 

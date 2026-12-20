@@ -10,9 +10,9 @@
 - Refined Technical Details highlighting so only the intended warning heading is emphasized while its explanatory text and status code remain unhighlighted.
 - Tightened SHA-1 thumbprint and timestamp URL validation, including validation of settings loaded from the per-user registry and a final pre-sign check.
 - Changed settings-save handling so rejected invalid certificate/timestamp text does not cause a misleading generic close-time warning, while genuine registry write failures remain reportable.
-- Reduced stack usage in the function previously reported by MSVC warning C6262 by moving the large temporary SignTool-path buffer to heap allocation. A fresh MSVC rebuild is still required to confirm the warning is resolved.
+- Reduced stack usage in the function previously reported by MSVC warning C6262 by moving the large temporary SignTool-path buffer to heap allocation. The user subsequently reported that Debug x64 Rebuild succeeded and C6262 disappeared; physical-card EXE signing/Verify and SimplySign Cloud signing/verification also succeeded after this change.
 - Updated application version metadata to 1.1.7 / 1.1.7.0.
-- Windows Debug x64 and Release x64 rebuilds and the new physical-card/SimplySign regression tests remain required for this exact source revision.
+- Debug x64 Rebuild and physical-card/SimplySign signing tests were subsequently reported successful after the stack-usage change. Release x64 Rebuild and the remaining Auto Detect, file-in-use, session-expiry, and negative/preflight tests remain outstanding.
 
 ## 1.1.6 (release candidate – signing validation and UI refinement)
 

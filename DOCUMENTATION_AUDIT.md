@@ -8,7 +8,7 @@
 
 The supplied working files include the native Win32 C source, Visual Studio resource script, README, changelog, user guide, testing plan, and security policy. The C source reports application version `1.1.7`; the resource script reports FileVersion and ProductVersion `1.1.7.0`. The documentation has been updated to identify the work as `1.1.7-dev` and to describe the recent provider-diagnostic, input-validation, settings-persistence, and UI changes.
 
-The project remains a development build. The user reported a successful Debug x64 rebuild before the later stack-usage change, with MSVC warning C6262 (76,220 bytes of stack). A heap-allocation change was subsequently prepared; that exact final source still needs a fresh Debug x64 and Release x64 rebuild.
+The project remains a development build. After the heap-allocation stack-usage change, the user reported a successful Debug x64 Rebuild with the previous MSVC C6262 warning no longer present. The user also reported successful physical-card EXE signing and post-sign Verify, and successful SimplySign Cloud signing and verification after that change. Release x64 Rebuild remains outstanding.
 
 ## 1.1.7-dev documentation coverage
 
@@ -20,8 +20,8 @@ The project remains a development build. The user reported a successful Debug x6
 
 ## Findings and publication checks
 
-1. Rebuild the exact final source in Visual Studio using Debug x64 and Release x64. Confirm whether C6262 is resolved and review all remaining warnings.
-2. Run the new tests in `TESTING_1.1.7-dev.md`, especially physical-card signing, SimplySign Cloud signing, Auto Detect, invalid registry values, and Refresh after installing CardManager while the application is open.
+1. Debug x64 Rebuild after the stack-usage change is reported successful and C6262 is reported resolved. Rebuild the exact final source in Release x64 and review all remaining warnings.
+2. Physical-card EXE signing/Verify and SimplySign Cloud signing/verification after the stack-usage change are reported successful. Run the remaining tests in `TESTING_1.1.7-dev.md`, especially Auto Detect, invalid registry values, and Refresh after installing CardManager while the application is open.
 3. Confirm that SimplySign mode is not blocked by missing proCertum CardManager and that physical-card mode does require the middleware.
 4. Confirm the Technical Details highlighting colors only the intended text ranges after refresh and resizing.
 5. Confirm both logs rotate independently and enforce the configured retention/aggregate limits by testing actual log growth.
@@ -36,8 +36,8 @@ The project remains a development build. The user reported a successful Debug x6
 
 ## Not verified
 
-- The exact final 1.1.7-dev source has not yet been rebuilt in MSVC after the stack-usage change.
-- No new physical-card or SimplySign signing operation was run as part of this documentation update.
+- Release x64 rebuild of the exact final 1.1.7-dev source has not been reported.
+- The Debug x64 rebuild and physical-card/SimplySign tests are user-reported results; this documentation update did not independently execute those tests.
 - CardManager installation-registration detection does not prove process/service health or successful private-key access.
 - No exhaustive static analysis, dependency audit, malware scan, penetration test, or cryptographic review was performed.
 - No Git commit, push, pull request, or merge was performed.
