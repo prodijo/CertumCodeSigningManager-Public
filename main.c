@@ -1,6 +1,7 @@
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <ws2tcpip.h>
 #include <commdlg.h>
 #include <commctrl.h>
 #include <richedit.h>
@@ -24,6 +25,7 @@
 #include <softpub.h>
 #include "resource.h"
 
+#pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Advapi32.lib")
 #pragma comment(lib, "Crypt32.lib")
 #pragma comment(lib, "Ncrypt.lib")
@@ -557,10 +559,21 @@ static void load_settings(void)
             SetWindowTextW(g_tool, value);
         if (registry_read_string(key, L"SignToolPathMode", value, ARRAY_COUNT(value)))
             g_manualToolPath = (_wcsicmp(value, L"Manual") == 0);
-        if (registry_read_string(key, L"TimestampURL", value, ARRAY_COUNT(value)) &&
-            is_valid_http_url(value))
-            SetWindowTextW(g_ts, value);
-        /* Invalid persisted URLs are ignored; the safe default remains active. */
+        if (registry_read_string(key, L"TimestampURL", value, ARRAY_COUNT(value))) {
+            if (is_valid_http_url(value)) {
+                SetWindowTextW(g_ts, value);
+            }
+            else {
+                /* Replace invalid persisted data, not merely ignore it. */
+                DWORD defaultBytes = (DWORD)((wcslen(TS_URL) + 1) * sizeof(wchar_t));
+                RegSetValueExW(key, L"TimestampURL", 0, REG_SZ,
+                    (const BYTE*)TS_URL, defaultBytes);
+                SetWindowTextW(g_ts, TS_URL);
+            }
+        }
+        else {
+            SetWindowTextW(g_ts, TS_URL);
+        }
         {
             DWORD source = 0;
             if (registry_read_dword(key, L"CertificateSource", &source) && source <= 2)
@@ -662,13 +675,14 @@ static BOOL save_settings(void)
     }
 
     GetWindowTextW(g_ts, value, (int)ARRAY_COUNT(value));
-    if (value[0] == L'\0' || is_valid_http_url(value)) {
-        if (RegSetValueExW(key, L"TimestampURL", 0, REG_SZ, (const BYTE*)value,
-            (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+    if (value[0] == L'\0' || !is_valid_http_url(value)) {
+        /* Never preserve a rejected URL in HKCU. Restore the known-good default. */
+        wcscpy_s(value, ARRAY_COUNT(value), TS_URL);
+        SetWindowTextW(g_ts, TS_URL);
     }
-    else {
-        /* Reject malformed UI input silently; preserve the last valid registry value. */
-    }
+    if (RegSetValueExW(key, L"TimestampURL", 0, REG_SZ, (const BYTE*)value,
+        (DWORD)((wcslen(value) + 1) * sizeof(wchar_t))) != ERROR_SUCCESS) ok = FALSE;
+
     {
         DWORD source = (DWORD)g_certificateSource;
         if (RegSetValueExW(key, L"CertificateSource", 0, REG_DWORD,
@@ -3242,6 +3256,33 @@ static BOOL is_file_in_use_error(const wchar_t* output)
     return FALSE;
 }
 
+static BOOL is_service_timeout_error(const wchar_t* output)
+{
+    if (!output || !output[0]) return FALSE;
+
+    /* WinINet/WinHTTP timeout HRESULT plus common provider/network wording.
+       Keep this separate from timestamp errors, which are classified first. */
+    if (contains_text_ci(output, L"0x80072EE2") ||
+        contains_text_ci(output, L"ERROR_WINHTTP_TIMEOUT") ||
+        contains_text_ci(output, L"ERROR_INTERNET_TIMEOUT"))
+        return TRUE;
+
+    static const wchar_t* const phrases[] = {
+        L"connection timed out", L"connection timeout",
+        L"service timed out", L"service timeout",
+        L"request timed out", L"request timeout",
+        L"operation timed out", L"operation timeout",
+        L"server timed out", L"server did not respond",
+        L"timed out waiting for", L"timeout while connecting",
+        L"timeout while communicating",
+        L"the wait operation timed out",
+        L"the semaphore timeout period has expired"
+    };
+    for (size_t i = 0; i < ARRAY_COUNT(phrases); ++i)
+        if (contains_text_ci(output, phrases[i])) return TRUE;
+    return FALSE;
+}
+
 static const wchar_t* classify_signtool_error(const wchar_t* output, DWORD exitCode,
     BOOL launched)
 {
@@ -3279,9 +3320,12 @@ static const wchar_t* classify_signtool_error(const wchar_t* output, DWORD exitC
         wcsstr(output, L"No signature") ||
         wcsstr(output, L"no signature")))
         return L"No digital signature";
-    if (output && (wcsstr(output, L"timestamp") ||
-        wcsstr(output, L"Timestamp")))
+    if (output && (contains_text_ci(output, L"timestamp") ||
+        contains_text_ci(output, L"time-stamp")))
         return L"Timestamp error";
+    if ((g_certificateSource == 2 || g_autoOperationSource == 2) &&
+        is_service_timeout_error(output))
+        return L"SimplySign cloud service timeout - check the network connection and SimplySign service availability";
     if (output && (wcsstr(output, L"private key") ||
         wcsstr(output, L"smart card") ||
         wcsstr(output, L"Smart card") ||
@@ -3533,18 +3577,75 @@ static void update_configuration_status(void)
     else if (!shaValid)
         SetWindowTextW(g_signStatus, L"Certificate SHA-1 is invalid. Enter 40 hexadecimal characters.");
     else if (!timestampValid)
-        SetWindowTextW(g_signStatus, L"Timestamp URL is missing or invalid. Enter a valid http:// or https:// timestamp service URL.");
+        SetWindowTextW(g_signStatus, L"Timestamp URL is missing or invalid. Enter a valid http:// timestamp service URL.");
     else
         SetWindowTextW(g_signStatus, L"Configuration format is valid.");
     update_action_buttons();
 }
 
+static BOOL is_valid_dns_or_ipv4_host(const wchar_t* host, size_t length)
+{
+    if (!host || length == 0 || length > 253) return FALSE;
+
+    /* A dotted-decimal host must be a valid IPv4 address, not a DNS name
+       that merely consists of digits and dots. */
+    BOOL onlyDigitsAndDots = TRUE;
+    for (size_t i = 0; i < length; ++i) {
+        if (!((host[i] >= L'0' && host[i] <= L'9') || host[i] == L'.')) {
+            onlyDigitsAndDots = FALSE;
+            break;
+        }
+    }
+    if (onlyDigitsAndDots) {
+        unsigned int parts = 0;
+        size_t i = 0;
+        while (i < length) {
+            unsigned int octet = 0;
+            size_t digits = 0;
+            while (i < length && host[i] >= L'0' && host[i] <= L'9') {
+                if (++digits > 3) return FALSE;
+                octet = octet * 10 + (unsigned int)(host[i] - L'0');
+                if (octet > 255) return FALSE;
+                ++i;
+            }
+            if (digits == 0 || (digits > 1 && host[i - digits] == L'0')) return FALSE;
+            ++parts;
+            if (i == length) break;
+            if (host[i++] != L'.') return FALSE;
+            if (i == length) return FALSE;
+        }
+        return parts == 4;
+    }
+
+    /* DNS hostname: labels are 1..63 characters, contain only ASCII
+       letters/digits/hyphens, and cannot begin or end with a hyphen. */
+    size_t labelStart = 0;
+    for (size_t i = 0; i <= length; ++i) {
+        if (i == length || host[i] == L'.') {
+            size_t labelLength = i - labelStart;
+            if (labelLength == 0 || labelLength > 63) return FALSE;
+            if (host[labelStart] == L'-' || host[i - 1] == L'-') return FALSE;
+            for (size_t j = labelStart; j < i; ++j) {
+                wchar_t c = host[j];
+                if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') ||
+                    (c >= L'0' && c <= L'9') || c == L'-')) return FALSE;
+            }
+            labelStart = i + 1;
+        }
+    }
+    return TRUE;
+}
+
 static BOOL is_valid_http_url(const wchar_t* value)
 {
     if (!value || !value[0]) return FALSE;
+
+    /* SignTool's configured DigiCert RFC 3161 endpoint has been verified
+       with HTTP in this application. HTTPS is deliberately rejected because
+       the current SignTool/provider combination returns an invalid timestamp
+       URL error for the HTTPS endpoint. */
     const wchar_t* authority = NULL;
     if (_wcsnicmp(value, L"http://", 7) == 0) authority = value + 7;
-    else if (_wcsnicmp(value, L"https://", 8) == 0) authority = value + 8;
     else return FALSE;
 
     /* Reject controls, whitespace, non-ASCII and command-line metacharacters. */
@@ -3553,6 +3654,7 @@ static BOOL is_valid_http_url(const wchar_t* value)
             *p == L'>' || *p == L'\\' || *p == L'|' || *p == L'^' ||
             *p == L'`' || *p == L'{' || *p == L'}') return FALSE;
     }
+
     if (!authority[0] || authority[0] == L'/' || authority[0] == L'?' ||
         authority[0] == L'#' || authority[0] == L'@') return FALSE;
 
@@ -3560,19 +3662,32 @@ static BOOL is_valid_http_url(const wchar_t* value)
     while (*authorityEnd && *authorityEnd != L'/' && *authorityEnd != L'?' &&
         *authorityEnd != L'#') ++authorityEnd;
     if (authorityEnd == authority) return FALSE;
-    for (const wchar_t* p = authority; p < authorityEnd; ++p)
-        if (*p == L'@') return FALSE; /* no user-info in timestamp URLs */
 
+    /* User-info is deliberately unsupported for timestamp service URLs. */
+    for (const wchar_t* p = authority; p < authorityEnd; ++p)
+        if (*p == L'@') return FALSE;
+
+    const wchar_t* hostStart = authority;
     const wchar_t* hostEnd = authorityEnd;
     const wchar_t* portStart = NULL;
+
     if (*authority == L'[') {
         const wchar_t* close = NULL;
-        for (const wchar_t* p = authority + 1; p < authorityEnd; ++p)
+        for (const wchar_t* p = authority + 1; p < authorityEnd; ++p) {
             if (*p == L']') { close = p; break; }
+        }
         if (!close || close == authority + 1) return FALSE;
-        for (const wchar_t* p = authority + 1; p < close; ++p)
-            if (!((*p >= L'0' && *p <= L'9') || (*p >= L'a' && *p <= L'f') ||
-                (*p >= L'A' && *p <= L'F') || *p == L':' || *p == L'.')) return FALSE;
+
+        /* Validate the literal as a real IPv6 address, not just a string
+           containing hexadecimal characters and colons. */
+        wchar_t address[INET6_ADDRSTRLEN + 1];
+        size_t addressLength = (size_t)(close - (authority + 1));
+        if (addressLength >= ARRAY_COUNT(address)) return FALSE;
+        memcpy(address, authority + 1, addressLength * sizeof(wchar_t));
+        address[addressLength] = L'\0';
+        IN6_ADDR parsedAddress;
+        if (InetPtonW(AF_INET6, address, &parsedAddress) != 1) return FALSE;
+
         hostEnd = close + 1;
         if (hostEnd < authorityEnd) {
             if (*hostEnd != L':') return FALSE;
@@ -3582,15 +3697,38 @@ static BOOL is_valid_http_url(const wchar_t* value)
     else {
         const wchar_t* colon = NULL;
         for (const wchar_t* p = authority; p < authorityEnd; ++p) {
-            if (*p == L':') { if (colon) return FALSE; colon = p; }
+            if (*p == L':') {
+                if (colon) return FALSE; /* IPv6 literals must use brackets. */
+                colon = p;
+            }
         }
         hostEnd = colon ? colon : authorityEnd;
         if (colon) portStart = colon + 1;
-        if (hostEnd == authority || *authority == L'.' || *(hostEnd - 1) == L'.') return FALSE;
-        for (const wchar_t* p = authority; p < hostEnd; ++p)
-            if (!((*p >= L'0' && *p <= L'9') || (*p >= L'a' && *p <= L'z') ||
-                (*p >= L'A' && *p <= L'Z') || *p == L'.' || *p == L'-')) return FALSE;
+        if (!is_valid_dns_or_ipv4_host(hostStart, (size_t)(hostEnd - hostStart)))
+            return FALSE;
+
+        /* RFC 6761 special-use names are reserved for documentation/testing,
+           not real public timestamp services. Do not persist these placeholders. */
+        {
+            size_t hostLength = (size_t)(hostEnd - hostStart);
+            static const wchar_t* reservedSuffixes[] = {
+                L".example", L".invalid", L".test", L".localhost"
+            };
+            for (size_t i = 0; i < ARRAY_COUNT(reservedSuffixes); ++i) {
+                size_t suffixLength = wcslen(reservedSuffixes[i]);
+                /* Compare exactly the suffix length: hostEnd points to the
+                   port separator or URL path, so a normal _wcsicmp would also
+                   compare the trailing ":port" or "/path" and miss the match. */
+                if (hostLength >= suffixLength &&
+                    _wcsnicmp(hostEnd - suffixLength, reservedSuffixes[i],
+                        suffixLength) == 0)
+                    return FALSE;
+            }
+            if (_wcsicmp(hostStart, L"localhost") == 0)
+                return FALSE;
+        }
     }
+
     if (portStart) {
         unsigned long port = 0;
         if (portStart >= authorityEnd) return FALSE;
@@ -3601,6 +3739,7 @@ static BOOL is_valid_http_url(const wchar_t* value)
         }
         if (port == 0) return FALSE;
     }
+
     /* Validate path/query/fragment and percent escapes. */
     for (const wchar_t* p = authorityEnd; *p; ++p) {
         if (*p == L'%') {
