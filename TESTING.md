@@ -117,10 +117,22 @@ This checklist is intended for Windows/Visual Studio validation. No test below i
 - Rebuild **Debug x64** and **Release x64**.
 - Resolve compiler errors before runtime testing; review warnings separately.
 - Run the above tests on a Windows machine with the required Windows SDK, SignTool, smart-card middleware, and SimplySign Desktop installed.
+- Record Visual Studio Code Analysis separately from compiler warnings and runtime tests; a clean Code Analysis result does not replace the runtime checklist.
 
-## Current status (updated 2026-12-20, after stack-usage fix)
+## Current status (updated 2026-12-20, after the latest message-text correction)
 
-The following end-to-end signing tests and build checks have been reported successful by the user on Windows:
+The following additional checks have now been reported by the user on the modified source:
+
+- Visual Studio Code Analysis was run and reported no findings.
+- A three-file signing/batch test was performed.
+- Both signing routes were exercised: SimplySign Cloud and the physical Certum card.
+- A working timestamp URL was tested successfully.
+- An intentionally incorrect timestamp URL was tested; the application displayed the expected validation warning.
+- The wording of that warning was corrected to state `http://` only, matching the production URL validator. The user reports that the tests were performed with this modified source.
+
+These results are user-reported. The exact per-file results and whether every one of the three files was signed separately through each provider are not specified here, so no more detailed coverage is claimed.
+
+The following end-to-end signing tests and build checks had also been reported successful by the user on Windows:
 
 - **Debug x64 Rebuild after the stack-usage fix:** succeeded; the previous MSVC C6262 warning (76,220 bytes of stack) no longer appeared.
 - **Release x64 Rebuild:** succeeded.
@@ -129,7 +141,7 @@ The following end-to-end signing tests and build checks have been reported succe
 - SimplySign + DLL: signing and verification passed in an earlier test.
 - Physical Certum card + PowerShell `.ps1`: signing and verification passed in an earlier test.
 
-The following validation remains outstanding unless separately completed. The latest provider-status and Auto Detect changes require the additional tests in section 4A:
+The following validation remains outstanding unless separately completed. The latest provider-status and Auto Detect changes require the additional tests in section 4A. The newly reported batch/provider/timestamp tests do not by themselves complete these separate diagnostic and negative-test cases:
 
 - Auto Detect behavior with both certificate sources available, including confirmation of which certificate is selected.
 - Windows runtime test of the file-in-use notification.

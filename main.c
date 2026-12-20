@@ -4022,7 +4022,7 @@ static void process(BOOL verify_only)
         return;
     }
     if (!verify_only && !is_valid_http_url(ts)) {
-        MessageBoxW(g_hwnd, L"Enter a valid timestamp URL beginning with http:// or https://.",
+        MessageBoxW(g_hwnd, L"Enter a valid timestamp URL beginning with http://.",
             L"Invalid timestamp URL", MB_OK | MB_ICONWARNING);
         SetFocus(g_ts);
         return;
@@ -4662,11 +4662,21 @@ static void apply_technical_detail_colors(HWND edit)
     CHARRANGE allText;
     CHARFORMAT2W baseFormat;
     CHARRANGE caret;
+    int selectedSource = g_certificateSource;
 
     if (!edit || !g_richEditModule) return;
 
-    /* Reset the complete document first. This guarantees that the explanatory
-       tail of a wrapped warning remains black after every Refresh operation. */
+    /* Use the current combo-box selection when available. This keeps the
+       diagnostics view synchronized with the provider currently selected
+       in the main window, including immediately after a provider change. */
+    if (g_certSource && IsWindow(g_certSource)) {
+        LRESULT currentSelection =
+            SendMessageW(g_certSource, CB_GETCURSEL, 0, 0);
+        if (currentSelection >= 0 && currentSelection <= 2)
+            selectedSource = (int)currentSelection;
+    }
+
+    /* Reset all formatting before applying the current diagnostic states. */
     allText.cpMin = 0;
     allText.cpMax = -1;
     SendMessageW(edit, EM_EXSETSEL, 0, (LPARAM)&allText);
@@ -4677,114 +4687,51 @@ static void apply_technical_detail_colors(HWND edit)
     baseFormat.crTextColor = RGB(0, 0, 0);
     SendMessageW(edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&baseFormat);
 
-    /* Common requirements: these are relevant in both signing modes. */
+    /* Shared prerequisites are relevant in every provider mode. */
     if (wcsstr(g_certSourceDetails, L"Microsoft SignTool: Missing or invalid") != NULL)
         tech_color_line_containing(edit, L"Microsoft SignTool:", missing);
     else
         tech_color_line_containing(edit, L"Microsoft SignTool:", good);
 
-    if (g_certificateSource == 1) {
-        /* Physical-card mode: CardManager, certificate, reader and card matter.
-           SimplySign rows are informational and deliberately remain neutral. */
+    if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
+        tech_color_line_containing(edit, L"Certificate:", missing);
+    else if (wcsstr(g_certSourceDetails, L"Certificate: Found") != NULL)
+        tech_color_line_containing(edit, L"Certificate:", good);
+
+    /* Show provider-specific diagnostics only when that provider is selected,
+       or show both sets in Auto Detect mode. Irrelevant provider rows remain
+       neutral instead of displaying warnings that do not affect this mode. */
+    if (selectedSource == 0 || selectedSource == 1) {
         if (wcsstr(g_certSourceDetails, L"proCertum CardManager: Not detected") != NULL)
             tech_color_line_containing(edit, L"proCertum CardManager:", missing);
-        else
+        else if (wcsstr(g_certSourceDetails, L"proCertum CardManager: Detected") != NULL)
             tech_color_line_containing(edit, L"proCertum CardManager:", good);
-
-        if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
-            tech_color_line_containing(edit, L"Certificate:", missing);
-        else
-            tech_color_line_containing(edit, L"Certificate:", good);
 
         if (wcsstr(g_certSourceDetails, L"Smart card reader: No reader detected") != NULL)
             tech_color_line_containing(edit, L"Smart card reader:", missing);
         else if (wcsstr(g_certSourceDetails, L"Smart card reader: Reader enumeration failed") != NULL)
             tech_color_line_containing(edit, L"Smart card reader:", warning);
-        else
+        else if (wcsstr(g_certSourceDetails, L"Smart card reader: Detected") != NULL)
             tech_color_line_containing(edit, L"Smart card reader:", good);
 
-        if (wcsstr(g_certSourceDetails, L"Smart card: No card inserted") != NULL)
+        if (wcsstr(g_certSourceDetails, L"Smart card: No card inserted") != NULL ||
+            wcsstr(g_certSourceDetails, L"Smart card: Not available (no reader)") != NULL)
             tech_color_line_containing(edit, L"Smart card:", missing);
         else if (wcsstr(g_certSourceDetails, L"Smart card: Could not determine") != NULL)
             tech_color_line_containing(edit, L"Smart card:", warning);
-        else
+        else if (wcsstr(g_certSourceDetails, L"Smart card: Card detected") != NULL)
             tech_color_line_containing(edit, L"Smart card:", good);
     }
-    else if (g_certificateSource == 2) {
-        /* Cloud mode: CardManager and physical reader/card rows are irrelevant. */
+
+    if (selectedSource == 0 || selectedSource == 2) {
         if (wcsstr(g_certSourceDetails, L"SimplySign Desktop: Not detected") != NULL)
             tech_color_line_containing(edit, L"SimplySign Desktop:", missing);
-        else
+        else if (wcsstr(g_certSourceDetails, L"SimplySign Desktop: Detected") != NULL)
             tech_color_line_containing(edit, L"SimplySign Desktop:", good);
-
-        if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
-            tech_color_line_containing(edit, L"Certificate:", missing);
-        else
-            tech_color_line_containing(edit, L"Certificate:", good);
-    }
-    else {
-        /* Auto Detect: color only the source supported by the live evidence.
-           A detected card + Microsoft Smart Card KSP identifies a physical-card
-           candidate; in that case CardManager is a required component and its
-           missing row must be red. Do not flag SimplySign as missing when a
-           physical card is already detected. */
-           /* The certificate may still identify the physical-card provider when
-              the reader/card has been unplugged. Do not require a currently
-              inserted card to classify the source: otherwise Auto Detect leaves
-              missing reader/card rows neutral precisely when they need attention. */
-        BOOL physicalCardCandidate =
-            wcsstr(g_certSourceDetails,
-                L"Key provider: Microsoft Smart Card Key Storage Provider") != NULL;
-        BOOL simplySignCandidate =
-            wcsstr(g_certSourceDetails, L"Key provider:") != NULL &&
-            (wcsstr(g_certSourceDetails, L"Key provider: SimplySign") != NULL ||
-                (wcsstr(g_certSourceDetails, L"Smart card: No card inserted") != NULL &&
-                    wcsstr(g_certSourceDetails, L"SimplySign Desktop: Detected") != NULL));
-
-        if (physicalCardCandidate) {
-            if (wcsstr(g_certSourceDetails, L"proCertum CardManager: Not detected") != NULL)
-                tech_color_line_containing(edit, L"proCertum CardManager:", missing);
-            else
-                tech_color_line_containing(edit, L"proCertum CardManager:", good);
-
-            if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
-                tech_color_line_containing(edit, L"Certificate:", missing);
-            else
-                tech_color_line_containing(edit, L"Certificate:", good);
-            if (wcsstr(g_certSourceDetails,
-                L"Smart card reader: No reader detected") != NULL)
-                tech_color_line_containing(edit, L"Smart card reader:", missing);
-            else if (wcsstr(g_certSourceDetails,
-                L"Smart card reader: Reader enumeration failed") != NULL)
-                tech_color_line_containing(edit, L"Smart card reader:", warning);
-            else
-                tech_color_line_containing(edit, L"Smart card reader:", good);
-
-            if (wcsstr(g_certSourceDetails,
-                L"Smart card: No card inserted") != NULL ||
-                wcsstr(g_certSourceDetails,
-                    L"Smart card: Not available (no reader)") != NULL)
-                tech_color_line_containing(edit, L"Smart card:", missing);
-            else if (wcsstr(g_certSourceDetails,
-                L"Smart card: Could not determine") != NULL)
-                tech_color_line_containing(edit, L"Smart card:", warning);
-            else
-                tech_color_line_containing(edit, L"Smart card:", good);
-        }
-        else if (simplySignCandidate) {
-            if (wcsstr(g_certSourceDetails, L"SimplySign Desktop: Not detected") != NULL)
-                tech_color_line_containing(edit, L"SimplySign Desktop:", missing);
-            else
-                tech_color_line_containing(edit, L"SimplySign Desktop:", good);
-            if (wcsstr(g_certSourceDetails, L"Certificate: Not found") != NULL)
-                tech_color_line_containing(edit, L"Certificate:", missing);
-            else
-                tech_color_line_containing(edit, L"Certificate:", good);
-        }
     }
 
-    /* Highlight only the short actionable headline. The status code and
-       explanatory text that follow it deliberately remain black. */
+    /* Highlight only the actionable PIN headline; leave the status code and
+       explanatory text in the default text color. */
     if (wcsstr(g_certSourceDetails, L"Private key: PIN required during signing") != NULL)
         tech_color_exact_text(edit, L"Private key: PIN required during signing", warning, TRUE);
 

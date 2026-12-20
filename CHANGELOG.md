@@ -13,7 +13,8 @@
 - Reduced stack usage in the function previously reported by MSVC warning C6262 by moving the large temporary SignTool-path buffer to heap allocation.
 - Updated application version metadata to 1.1.7 / 1.1.7.0.
 - After the stack-usage change, the user reported successful Debug x64 and Release x64 Rebuilds. The previous Debug-build MSVC C6262 warning no longer appeared. Physical-card EXE signing and post-sign Verify, as well as SimplySign Cloud signing and verification, were also reported successful after this change.
-- The remaining Auto Detect, file-in-use, session-expiry, and negative/preflight tests remain outstanding.
+- Additional user-reported validation on the modified source: Visual Studio Code Analysis completed with no findings; a three-file batch test was performed; both SimplySign Cloud and physical Certum-card signing routes were exercised; a working timestamp URL succeeded; and an intentionally incorrect timestamp URL produced the expected validation warning. The warning text was corrected to specify `http://` only, matching the production validator.
+- Auto Detect edge cases, file-in-use notification, SimplySign session-expiry, invalid persisted registry values, and the other detailed negative/preflight checks remain outstanding unless separately recorded as completed in `TESTING.md`.
 
 ## 1.1.6 (release candidate – signing validation and UI refinement)
 

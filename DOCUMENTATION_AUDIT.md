@@ -8,7 +8,7 @@
 
 The supplied working files include the native Win32 C source, Visual Studio resource script, README, changelog, user guide, testing plan, and security policy. The C source reports application version `1.1.7`; the resource script reports FileVersion and ProductVersion `1.1.7.0`. The documentation has been updated to identify the work as `1.1.7-dev` and to describe the recent provider-diagnostic, input-validation, settings-persistence, and UI changes.
 
-The project remains a development build. After the heap-allocation stack-usage change, the user reported successful Debug x64 and Release x64 Rebuilds. The previous MSVC C6262 warning no longer appeared in the Debug build. The user also reported successful physical-card EXE signing and post-sign Verify, and successful SimplySign Cloud signing and verification after that change.
+The project remains a development build. After the heap-allocation stack-usage change, the user reported successful Debug x64 and Release x64 Rebuilds. The previous MSVC C6262 warning no longer appeared in the Debug build. The user also reported successful physical-card EXE signing and post-sign Verify, and successful SimplySign Cloud signing and verification after that change. In a later test round on the modified source, the user additionally reported a three-file batch test, exercising both SimplySign Cloud and the physical Certum card, testing one working and one intentionally incorrect timestamp URL, and confirming that the invalid-URL warning appeared. Visual Studio Code Analysis was also run with no findings reported. These are user-reported results; this audit did not independently execute them.
 
 ## 1.1.7-dev documentation coverage
 
@@ -21,7 +21,7 @@ The project remains a development build. After the heap-allocation stack-usage c
 ## Findings and publication checks
 
 1. Debug x64 and Release x64 Rebuilds after the stack-usage change are reported successful; C6262 is reported resolved in the Debug build. Review any remaining compiler warnings in the final source.
-2. Physical-card EXE signing/Verify and SimplySign Cloud signing/verification after the stack-usage change are reported successful. Run the remaining tests in `TESTING.md`, especially Auto Detect, invalid registry values, and Refresh after installing CardManager while the application is open.
+2. Physical-card and SimplySign Cloud signing/verification are reported successful. The later three-file, provider, timestamp-success, and invalid-timestamp-warning tests are also reported complete on the modified source. Run the remaining tests in `TESTING.md`, especially Auto Detect, invalid registry values, session expiry, file-in-use notification, and Refresh after installing CardManager while the application is open.
 3. Confirm that SimplySign mode is not blocked by missing proCertum CardManager and that physical-card mode does require the middleware.
 4. Confirm the Technical Details highlighting colors only the intended text ranges after refresh and resizing.
 5. Confirm both logs rotate independently and enforce the configured retention/aggregate limits by testing actual log growth.
@@ -33,6 +33,14 @@ The project remains a development build. After the heap-allocation stack-usage c
 - Confirm that public maintainer attribution is intentional before pushing.
 - Do not publish screenshots that expose real certificate thumbprints, local user paths, or other identifying information.
 - Inspect `git status` and the staged diff before every push; ignore rules do not remove files already tracked.
+
+## Updated validation status
+
+- Visual Studio Code Analysis: user reports no findings.
+- Three-file batch test: user reports completed on the modified source.
+- Provider paths: user reports testing both SimplySign Cloud and the physical Certum card.
+- Timestamp handling: user reports one working URL and one incorrect URL tested; the expected warning appeared for the incorrect URL. The warning text was then corrected to say `http://` only, and the user confirms testing was performed with the modified source.
+- These reports do not establish that every checklist item in `TESTING.md` has passed. Remaining cases are listed there and should stay open until individually tested.
 
 ## Not verified
 
